@@ -1,0 +1,259 @@
+nicole: list 60, 90, 120 and 144 Hz and program the panel for the chosen one
+--- a/drivers/gpu/drm/panel/panel-visionox-vtdr6130.c
++++ b/drivers/gpu/drm/panel/panel-visionox-vtdr6130.c
+@@ -22,7 +22,8 @@
+ 
+ /**
+  * struct visionox_vtdr6130_desc - per-integration description
+- * @mode: the single display mode exposed by this variant
++ * @modes: display modes exposed by this variant, the preferred one first
++ * @num_modes: number of entries in @modes
+  * @supplies: regulator names, in power-on order
+  * @num_supplies: number of entries in @supplies
+  * @supply_on_delay_ms: optional per-supply delay after enabling it; when
+@@ -36,7 +37,8 @@
+  * @on: panel initialisation sequence
+  */
+ struct visionox_vtdr6130_desc {
+-	const struct drm_display_mode *mode;
++	const struct drm_display_mode *modes;
++	unsigned int num_modes;
+ 	const struct regulator_bulk_data *supplies;
+ 	unsigned int num_supplies;
+ 	const unsigned int *supply_on_delay_ms;
+@@ -56,6 +58,7 @@
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data *supplies;
+ 	const struct visionox_vtdr6130_desc *desc;
++	struct drm_connector *connector;
+ 	enum drm_panel_orientation orientation;
+ };
+ 
+@@ -241,8 +244,73 @@
+ }
+ 
+ /*
++ * Razer Edge: registers that select the panel's own refresh rate in command
++ * mode, from timing@0..3 of the vendor device tree. Clock, voltages and all
++ * other registers are the same for the four rates.
++ */
++struct visionox_vtdr6130_nicole_rate {
++	unsigned int hz;
++	u8 group;		/* 0x6c */
++	u8 b1_tail[10];		/* last bytes of 0xb1 */
++	u8 timing[24];		/* page 0x13: 0xd3 (60/90 Hz) or 0xce (120/144 Hz) */
++};
++
++static const struct visionox_vtdr6130_nicole_rate visionox_vtdr6130_nicole_rates[] = {
++	{
++		.hz = 144, .group = 0x01,
++		.b1_tail = { 0x00, 0x14, 0x00, 0x01, 0x66, 0x00, 0x14, 0x05, 0xcc, 0x00 },
++		.timing = { 0xce, 0x09, 0x11, 0x09, 0x11, 0x08, 0xc1, 0x07,
++			    0xfa, 0x05, 0xa4, 0x00, 0x3c, 0x00, 0x34, 0x00,
++			    0x24, 0x00, 0x0c, 0x00, 0x0c, 0x04, 0x00, 0x35 },
++	}, {
++		.hz = 120, .group = 0x01,
++		.b1_tail = { 0x01, 0xfc, 0x00, 0x01, 0x66, 0x00, 0x14, 0x0d, 0x6c, 0x00 },
++		.timing = { 0xce, 0x0a, 0xe1, 0x0a, 0xe1, 0x0a, 0x81, 0x09,
++			    0x92, 0x06, 0xc5, 0x00, 0x48, 0x00, 0x3e, 0x00,
++			    0x2b, 0x00, 0x0c, 0x00, 0x0c, 0x05, 0x00, 0x3f },
++	}, {
++		.hz = 90, .group = 0x02,
++		.b1_tail = { 0x00, 0x14, 0x00, 0x01, 0x66, 0x00, 0x14, 0x05, 0xcc, 0x00 },
++		.timing = { 0xd3, 0x0e, 0x81, 0x0e, 0x81, 0x0e, 0x01, 0x0c,
++			    0xc3, 0x09, 0x06, 0x00, 0x60, 0x00, 0x53, 0x00,
++			    0x3a, 0x00, 0x0c, 0x00, 0x0c, 0x07, 0x00, 0x54 },
++	}, {
++		.hz = 60, .group = 0x02,
++		.b1_tail = { 0x01, 0xfc, 0x00, 0x01, 0x66, 0x00, 0x14, 0x0d, 0x6c, 0x00 },
++		.timing = { 0xd3, 0x15, 0xc2, 0x15, 0xc2, 0x15, 0x02, 0x13,
++			    0x25, 0x0d, 0x8a, 0x00, 0x90, 0x00, 0x7d, 0x00,
++			    0x57, 0x00, 0x0c, 0x00, 0x0c, 0x0b, 0x00, 0x7e },
++	},
++};
++
++/*
++ * The panel API does not pass the mode to prepare(). It is called from the
++ * commit, after the new state was swapped in, so the connector has it. A
++ * userspace mode in between two rates gets the nearest one.
++ */
++static const struct visionox_vtdr6130_nicole_rate *
++visionox_vtdr6130_nicole_get_rate(struct visionox_vtdr6130 *ctx)
++{
++	const struct visionox_vtdr6130_nicole_rate *best = &visionox_vtdr6130_nicole_rates[0];
++	struct drm_connector *connector = ctx->connector;
++	unsigned int i;
++	int hz;
++
++	if (!connector || !connector->state || !connector->state->crtc ||
++	    !connector->state->crtc->state)
++		return best;
++
++	hz = drm_mode_vrefresh(&connector->state->crtc->state->mode);
++	for (i = 1; i < ARRAY_SIZE(visionox_vtdr6130_nicole_rates); i++)
++		if (abs(hz - (int)visionox_vtdr6130_nicole_rates[i].hz) < abs(hz - (int)best->hz))
++			best = &visionox_vtdr6130_nicole_rates[i];
++
++	return best;
++}
++
++/*
+  * Command mode init sequence used by the Razer Edge (nicole) Android
+- * kernel, 144Hz timing (timing@3 of
++ * kernel (timing@0..3 of
+  * dsi-panel-vtdr6130-dsc-fhd-plus-144hz-cmd.dtsi). It differs from the
+  * sequence above in 0x6f (0x02 = command mode interface), in the module
+  * specific tuning on pages 0x10/0x12/0x15 and in the missing trailing
+@@ -252,8 +320,14 @@
+ {
+ 	struct mipi_dsi_device *dsi = ctx->dsi;
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
++	const struct visionox_vtdr6130_nicole_rate *rate = visionox_vtdr6130_nicole_get_rate(ctx);
++	u8 b1[] = { 0xb1, 0x01, 0x38, 0x00, 0x14, 0x00, 0x1c, 0x00, 0x01, 0x66, 0x00, 0x14,
++		    0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+ 	struct drm_dsc_picture_parameter_set pps;
+ 
++	dev_dbg(&dsi->dev, "panel refresh rate %u Hz\n", rate->hz);
++	memcpy(&b1[12], rate->b1_tail, sizeof(rate->b1_tail));
++
+ 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+ 
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x03, 0x01);
+@@ -318,18 +392,12 @@
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x65, 0x05);
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf3, 0x0f);
+ 
+-	/* 144Hz: 0x6c = 0x01 selects the 120/144Hz group, B1/CE pick 144Hz */
+-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6c, 0x01);
++	/* the refresh rate */
++	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x6c, rate->group);
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa, 0x10);
+-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb1, 0x01, 0x38, 0x00, 0x14,
+-				     0x00, 0x1c, 0x00, 0x01, 0x66, 0x00, 0x14,
+-				     0x00, 0x14, 0x00, 0x01, 0x66, 0x00, 0x14,
+-				     0x05, 0xcc, 0x00);
++	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, b1, sizeof(b1));
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa, 0x13);
+-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xce, 0x09, 0x11, 0x09, 0x11,
+-				     0x08, 0xc1, 0x07, 0xfa, 0x05, 0xa4, 0x00,
+-				     0x3c, 0x00, 0x34, 0x00, 0x24, 0x00, 0x0c,
+-				     0x00, 0x0c, 0x04, 0x00, 0x35);
++	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, rate->timing, sizeof(rate->timing));
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa, 0x00);
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0x00);
+ 
+@@ -408,24 +476,29 @@
+ };
+ 
+ /*
+- * Razer Edge timings: all four vendor modes (60/90/120/144Hz) share the same
+- * pixel clock and only differ in the vertical front porch (3436/1484/508/20).
+- * Only the 144Hz mode is exposed for now, as the init sequence programs the
+- * panel's internal refresh rate and the panel API does not tell us which mode
+- * was picked at prepare time.
++ * Razer Edge timings: all four vendor modes share the same pixel clock and
++ * only differ in the vertical front porch.
+  */
+-static const struct drm_display_mode visionox_vtdr6130_nicole_mode = {
+-	.clock = (1080 + 20 + 4 + 20) * (2400 + 20 + 4 + 16) * 144 / 1000,
+-	.hdisplay = 1080,
+-	.hsync_start = 1080 + 20,
+-	.hsync_end = 1080 + 20 + 4,
+-	.htotal = 1080 + 20 + 4 + 20,
+-	.vdisplay = 2400,
+-	.vsync_start = 2400 + 20,
+-	.vsync_end = 2400 + 20 + 4,
+-	.vtotal = 2400 + 20 + 4 + 16,
+-	.width_mm = 71,
+-	.height_mm = 158,
++#define NICOLE_MODE(hz, vfp)						\
++	{								\
++		.clock = (1080 + 20 + 4 + 20) * (2400 + (vfp) + 4 + 16) * (hz) / 1000, \
++		.hdisplay = 1080,					\
++		.hsync_start = 1080 + 20,				\
++		.hsync_end = 1080 + 20 + 4,				\
++		.htotal = 1080 + 20 + 4 + 20,				\
++		.vdisplay = 2400,					\
++		.vsync_start = 2400 + (vfp),				\
++		.vsync_end = 2400 + (vfp) + 4,				\
++		.vtotal = 2400 + (vfp) + 4 + 16,			\
++		.width_mm = 71,						\
++		.height_mm = 158,					\
++	}
++
++static const struct drm_display_mode visionox_vtdr6130_nicole_modes[] = {
++	NICOLE_MODE(144, 20),
++	NICOLE_MODE(120, 508),
++	NICOLE_MODE(90, 1484),
++	NICOLE_MODE(60, 3436),
+ };
+ 
+ static int visionox_vtdr6130_get_modes(struct drm_panel *panel,
+@@ -433,19 +506,26 @@
+ {
+ 	struct visionox_vtdr6130 *ctx = to_visionox_vtdr6130(panel);
+ 	struct drm_display_mode *mode;
++	unsigned int i;
+ 
+-	mode = drm_mode_duplicate(connector->dev, ctx->desc->mode);
+-	if (!mode)
+-		return -ENOMEM;
+-
+-	drm_mode_set_name(mode);
+-
+-	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+-	connector->display_info.width_mm = mode->width_mm;
+-	connector->display_info.height_mm = mode->height_mm;
+-	drm_mode_probed_add(connector, mode);
++	ctx->connector = connector;
++
++	for (i = 0; i < ctx->desc->num_modes; i++) {
++		mode = drm_mode_duplicate(connector->dev, &ctx->desc->modes[i]);
++		if (!mode)
++			return -ENOMEM;
++
++		drm_mode_set_name(mode);
++
++		mode->type = DRM_MODE_TYPE_DRIVER;
++		if (i == 0)
++			mode->type |= DRM_MODE_TYPE_PREFERRED;
++		connector->display_info.width_mm = mode->width_mm;
++		connector->display_info.height_mm = mode->height_mm;
++		drm_mode_probed_add(connector, mode);
++	}
+ 
+-	return 1;
++	return ctx->desc->num_modes;
+ }
+ 
+ static enum drm_panel_orientation
+@@ -559,7 +639,8 @@
+ }
+ 
+ static const struct visionox_vtdr6130_desc visionox_vtdr6130_desc = {
+-	.mode = &visionox_vtdr6130_mode,
++	.modes = &visionox_vtdr6130_mode,
++	.num_modes = 1,
+ 	.supplies = visionox_vtdr6130_supplies,
+ 	.num_supplies = ARRAY_SIZE(visionox_vtdr6130_supplies),
+ 	.reset_assert_ms = 10,
+@@ -573,7 +654,8 @@
+ };
+ 
+ static const struct visionox_vtdr6130_desc visionox_vtdr6130_nicole_desc = {
+-	.mode = &visionox_vtdr6130_nicole_mode,
++	.modes = visionox_vtdr6130_nicole_modes,
++	.num_modes = ARRAY_SIZE(visionox_vtdr6130_nicole_modes),
+ 	.supplies = visionox_vtdr6130_nicole_supplies,
+ 	.num_supplies = ARRAY_SIZE(visionox_vtdr6130_nicole_supplies),
+ 	.supply_on_delay_ms = visionox_vtdr6130_nicole_supply_delays,
+@@ -591,7 +673,8 @@
+ 
+ /* the board's power sequence, the stock video mode panel setup */
+ static const struct visionox_vtdr6130_desc visionox_vtdr6130_nicole_video_desc = {
+-	.mode = &visionox_vtdr6130_mode,
++	.modes = &visionox_vtdr6130_mode,
++	.num_modes = 1,
+ 	.supplies = visionox_vtdr6130_nicole_supplies,
+ 	.num_supplies = ARRAY_SIZE(visionox_vtdr6130_nicole_supplies),
+ 	.supply_on_delay_ms = visionox_vtdr6130_nicole_supply_delays,

@@ -1,0 +1,9 @@
+[Unit]
+Description=Razer Edge REMOTE DEBUG (access from the PC over Wi-Fi; remove with: edge-debug uninstall)
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/edge-debug/daemon
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

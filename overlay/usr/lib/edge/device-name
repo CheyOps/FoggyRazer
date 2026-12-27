@@ -1,0 +1,5 @@
+#!/bin/bash
+# The Edge's name on Bluetooth, the network and in Steam. Only replaces the image's own name ("frame") and the
+# long Qualcomm board name, so a name you chose stays. Change it: hostnamectl set-hostname "My Edge"
+case "$(cat /etc/hostname 2>/dev/null)" in ""|frame|qualcomm-technologies-*) ;; *) exit 0 ;; esac
+hostnamectl set-hostname --static razer-edge && hostnamectl set-hostname --pretty "Razer Edge"

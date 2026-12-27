@@ -1,0 +1,19 @@
+Foggy Cliff by CheyOps Research
+
+Permission is granted to use, copy, modify, and distribute this project under the licenses
+listed below, provided that credit is given: retain this notice, or credit "Foggy Cliff by
+CheyOps Research" with a link to the original source.
+
+The following licenses apply:
+
+  Our own code                   MIT              LICENSES/MIT-Foggy-Cliff.txt
+  Pictures (branding/art/) and   CC BY 4.0        LICENSES/CC-BY-4.0.txt
+  documents
+  Files based on Zaviya, and     GPL-2.0-only     LICENSES/GPL-2.0.txt
+  everything in patches/
+  Files based on nicole-linux    MIT, theirs      LICENSES/MIT.txt
+  scripts
+
+CREDITS.md lists every file that is based on someone else's work; what it does not list is ours.
+The GPL is not our choice: those parts came with it, and changed versions of them must stay under it.
+The pictures were made with ChatGPT.

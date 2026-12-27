@@ -1,0 +1,17 @@
+#!/bin/bash
+# Build the System Settings page for this system's own Qt and KDE: on the Edge, or inside the image (tools/apply-edge.sh).
+# Skipped when nothing changed. The page is a plugin: /usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_foggycliff.so
+set -euo pipefail
+cd "$(dirname "$0")"
+OUT=/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_foggycliff.so; STAMP=/usr/lib/edge/settings-page.built
+SUM=$(cat build kcm.cpp kcm.qrc main.qml kcm_foggycliff.json | sha256sum)
+[ ! -f $OUT ] || [ "$(cat $STAMP 2>/dev/null)" != "$SUM" ] || { echo "settings page: up to date"; exit 0; }
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; cp kcm.cpp kcm.qrc main.qml kcm_foggycliff.json "$T/"; cd "$T"
+Q=/usr/include/qt6; K=/usr/include/KF6; I=(-I. -I$Q)
+for m in Core Gui Widgets Network Qml QmlIntegration Quick; do I+=("-I$Q/Qt$m"); done
+for m in KCMUtilsCore KCMUtilsQuick KCMUtils KCoreAddons KConfig KConfigCore KConfigGui KI18n; do I+=("-I$K/$m"); done
+/usr/lib/qt6/moc "${I[@]}" kcm.cpp -o kcm.moc
+/usr/lib/qt6/rcc -name foggycliff kcm.qrc -o qrc.cpp
+g++ -std=c++20 -O2 -fPIC -shared -s -DQT_NO_DEBUG -DQT_PLUGIN "${I[@]}" kcm.cpp qrc.cpp -o out.so -Wl,--no-undefined \
+	-lKF6KCMUtilsQuick -lKF6KCMUtilsCore -lKF6CoreAddons -lQt6Network -lQt6Qml -lQt6Gui -lQt6Core
+install -m644 out.so $OUT.new; mv $OUT.new $OUT; echo "$SUM" > $STAMP; echo "settings page: built"

@@ -1,0 +1,10 @@
+[Unit]
+Description=Close the on-screen keyboard when a menu is tapped (Desktop Mode)
+PartOf=plasma-workspace.target
+After=plasma-workspace.target
+
+[Service]
+ExecStart=/usr/lib/edge/keyboard-menus
+Restart=on-failure
+RestartSec=3
+Slice=background.slice

@@ -1,0 +1,7 @@
+Foggy Cliff: an unofficial SteamOS port for the Razer Edge, by CheyOps Research.
+
+Based on Zaviya (github.com/hashtagbasit/Zaviya), which builds on SteamOS-ARM-SM8550 by MaSi, and on
+nicole-linux (github.com/aktundoruk/nicole-linux), which provides nearly all of the hardware support.
+
+Not affiliated with or endorsed by Valve, Razer, Zaviya or nicole-linux. Please don't ask them for support
+with this version. SteamOS, Steam and Razer Edge are trademarks of their owners.

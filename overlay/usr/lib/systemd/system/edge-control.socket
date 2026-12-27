@@ -1,0 +1,10 @@
+[Unit]
+Description=Foggy Cliff Control: requests from the settings panel
+[Socket]
+ListenStream=/run/edge-control.sock
+SocketUser=steamos
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+[Install]
+WantedBy=sockets.target

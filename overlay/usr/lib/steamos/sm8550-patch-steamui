@@ -1,0 +1,218 @@
+#!/bin/bash
+# Foggy Cliff: changed (December 2026) from Zaviya's version, GPL-2.0: names, colours and our own welcome tour; starts our first-run settings.
+# Frame / steamdeck_stable ARM Gamepad UI hangs the library spinner until
+# AppStore sees update_complete(). This client only sends partial overviews
+# (CURLStore 136/9, no asset URLs), so that flag never arrives.
+# Minified names change between builds — patch by regex, not a fixed string.
+set +e
+root="${1:-/home/steamos/.local/share/Steam/steamui}"
+python3 - "$root" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if not root.is_dir():
+    sys.exit(0)
+
+# Original (names vary):
+#   await new Promise((e,t)=>{let r=e;SteamClient.Apps.RegisterForAppOverviewChanges(e=>{this.UpdateAppOverview(e)&&(this.m_bIsInitialized=!0,r&&r(),r=null)})})
+# Resolve on first overview OR after 1.5s. Overlay/QAM already work; this
+# is what leaves the Steam wheel spinning on a logged-in session.
+# Closing sequence after `r=null` is `)})}`  →  ) } ) } )
+_END = r"\)" r"\}" r"\)" r"\}" r"\)"
+APP_WAIT = re.compile(
+    r"await new Promise\(\((\w+),(\w+)\)=>\{let (\w+)=\1;"
+    r"SteamClient\.Apps\.RegisterForAppOverviewChanges\((\w+)=>\{"
+    r"this\.UpdateAppOverview\(\4\)&&\(this\.m_bIsInitialized=!0,"
+    r"\3&&\3\(\),\3=null" + _END
+)
+APP_WAIT_NEW = (
+    r"await new Promise((\1,\2)=>{let \3=\1;"
+    r"const done=()=>{this.m_bIsInitialized=!0;\3&&\3();\3=null};"
+    r"setTimeout(done,1500);"
+    r"SteamClient.Apps.RegisterForAppOverviewChanges(\4=>{"
+    r"this.UpdateAppOverview(\4);done()})})"
+)
+
+# BootStrapperInhibitAll (steam.cfg) makes the client report eresult
+# Blocked (40) for its own update. Settings shows an error and the OOBE
+# update step is stuck on "Unable to download the required update (40)".
+# Treat Blocked like OK in both check and apply results.
+#   for(const q of he)if(q.eresult!=a.R){  →  ...if(q.eresult!=a.R&&q.eresult!=40){
+BLOCKED = re.compile(
+    r"(GetMostSpecific(?:Check|Apply)Result\(\)\{const (\w+)=this\.m_updateState\."
+    r"update_(?:check|apply)_results\?\?\[\{eresult:[\w.$]+\}\];let [\w$]+=!1;"
+    r"for\(const ([\w$]+) of \2\)if\(\3\.eresult!=[\w.$]+)\)"
+)
+
+# First-run setup's update step. Client updates are blocked here, so nothing was
+# applied and Steam has no reason to restart: without the restart the screen
+# stays on and setup goes straight to sign-in. The step also shows its error
+# page for as long as the update state is still "invalid", which flashes a
+# failure before it finishes. Keep the page for real errors only.
+SETUP_RESTART = re.compile(r"(\?\w+\.bRequireReboot=!0:\w+\.bRequireSteamRestart=)!0(,console\.assert\()")
+SETUP_ERROR = re.compile(
+    r"(\w+!=null&&\w+!=[\w.$]+)\|\|\w+==[\w.$]+(\?\w+==[\w.$]+\?\(0,\w+\.jsx\)\([\w.$]+,\{onTryAgain:)"
+)
+# Setup's first page is meant for a device waiting for a controller to be
+# plugged in. It advances as soon as input exists, and a handheld always has it.
+SETUP_INPUT = re.compile(r"(\w+=\(0,[\w.$]+\)\([\w.$]+\.NumKeyboards\)>0\|\|\w+\.length>0)(,\w+=\w+&&\w+;let)")
+
+# Setup's second stage pairs controllers and asks about TV underscan and audio
+# outputs, none of which applies to a handheld, and sign-in stays blocked until
+# it is done. Finish both stages together when the first one ends.
+SETUP_STAGE2 = re.compile(r"async\((\w+),(\w+)\)=>\{(\w+\.\w+)\.SetOOBEComplete\(\),(\w+)\(\1,\2\)\}")
+
+# Exact leftovers from older steamui builds.
+EXACT = [
+    (
+        "SetAutoPairDeviceTypes(w){this.m_rgAutoPairDeviceTypes=w,this.m_rgAutoPairDeviceTypes.length",
+        "SetAutoPairDeviceTypes(w){this.m_rgAutoPairDeviceTypes=w||[],this.m_rgAutoPairDeviceTypes.length",
+    ),
+    (
+        'ResolveURL(C,...f){const D=this.m_steamUrls[C];if(!D)return;let L=D.url;',
+        'ResolveURL(C,...f){const D=this.m_steamUrls[C];if(!D)return"https://store.steampowered.com/";let L=D.url;',
+    ),
+    (
+        "this.m_vecLoginUsers=await SteamClient.User.GetLoginUsers()",
+        "this.m_vecLoginUsers=(await SteamClient.User.GetLoginUsers())||[]",
+    ),
+    (
+        "this.m_hOverlayChatBrowserInfoChanged=SteamClient.WebChat.RegisterOverlayChatBrowserInfoChanged(this.OnOverlayChatBrowserInfoChanged),this.m_CMInterface.RunWhenLoggedOn(()=>{this.OnOverlayChatBrowserInfoChanged()})",
+        "this.m_hOverlayChatBrowserInfoChanged=SteamClient.WebChat&&SteamClient.WebChat.RegisterOverlayChatBrowserInfoChanged&&SteamClient.WebChat.RegisterOverlayChatBrowserInfoChanged(this.OnOverlayChatBrowserInfoChanged),this.m_CMInterface&&this.m_CMInterface.RunWhenLoggedOn(()=>{SteamClient.WebChat&&this.OnOverlayChatBrowserInfoChanged()})",
+    ),
+]
+
+# Foggy Cliff: our own guided tour instead of Steam's. Steam's is about its own devices, and without a
+# controller it explains keyboard shortcuts. Same page style and the same last page. English only: in other languages Steam's pages stay, with the names and buttons corrected below.
+TOUR = re.compile(
+    r"function ([\w$]+)\(\)\{return\[([\w$]+),([\w$]+),([\w$]+),([\w$]+)\]\}(?=function \2\(\)\{return\(0,([\w$]+)\.jsxs\)\(([\w$]+),"
+    r"\{children:\[\(0,\6\.jsx\)\(([\w$]+),\{children:\(0,([\w$]+)\.([\w$]+)\)\([^{}]*?\"#GuidedTour_SteamOS_Welcome_Title\""
+    r"[^{}]*\}\),\(0,\6\.jsx\)\(([\w$]+),\{children:[^{}]*\}\),\(0,\6\.jsx\)\(([\w$]+),\{\}\)\]\}\)\})"
+)
+PAGES = [
+    ("Welcome to Foggy Cliff", "An unofficial port of SteamOS for your Razer Edge. Here are a few tips before you start playing."),
+    ("Steam menu", "Library, Store, Settings and Power. Press Home on your controller, or hold both volume buttons on the Edge."),
+    ("Quick menu", "Notifications, friends, brightness and performance. Press Home + A on your controller, or hold both volume buttons again while the Steam menu is open."),
+    ("Leaving a game", "Open the Steam menu the same way and choose Exit game."),
+    ("Power button", "Press it once to sleep and once more to wake up. Waking up can take 10 to 20 seconds."),
+    ("Foggy Cliff Control", "Sleep times, frame rate, speed and fan: open the quick menu and choose the plug. In Desktop Mode it is a page in System Settings."),
+]
+def tour(m):
+    fn, a, b, c, last, jsx, box, title, loc, text, desc, more = m.groups()
+    page = (f"([t,d])=>()=>(0,{jsx}.jsxs)({box},{{children:[(0,{jsx}.jsx)({title},{{children:t}}),"
+            f"(0,{jsx}.jsx)({desc},{{children:d}}),(0,{jsx}.jsx)({more},{{}})]}})")
+    return (f'function {fn}(){{return(0,{loc}.{text})("#GuidedTour_BPM_SteamButton_Title")!=="Steam Menu"?[{a},{b},{c},{last}]:'
+            f"window.foggyCliffTour??=[...{json.dumps(PAGES)}.map({page}),{last}]}}")
+# "Press any button to continue" on a device with a touchscreen: Steam's other text, "... or tap the screen".
+TOUR_TAP = re.compile(r'(default:\w+="#GuidedTour_ContinueMessage_Template)_NonDeck(";break\})')
+# The tour's last step starts with a page about parental controls: go straight to "Have fun" (0 parental, 1 its details, 2 have fun).
+TOUR_END = re.compile(r"(const\{strSendOffTitle:[\w$]+,strSendOffDescription:[\w$]+\}=[\w$]+,\[[\w$]+,[\w$]+\]=[\w$]+\.useState\()0\)")
+
+changed = 0
+for p in list(root.glob("chunk*.js")) + list(root.glob("library.js")):
+    txt = p.read_text(errors="replace")
+    orig = txt
+    if "setTimeout(done,1500)" not in txt or "RegisterForAppOverviewChanges" not in txt:
+        txt, n = APP_WAIT.subn(APP_WAIT_NEW, txt, count=1)
+        if n:
+            print(f"patched AppStore wait in {p.name}", file=sys.stderr)
+    txt, n = BLOCKED.subn(lambda m: f"{m.group(1)}&&{m.group(3)}.eresult!=40)", txt)
+    if n:
+        print(f"patched updater Blocked(40) x{n} in {p.name}", file=sys.stderr)
+    for old, new in EXACT:
+        if old in txt:
+            txt = txt.replace(old, new)
+    for rx, new, what in (
+        (SETUP_RESTART, r"\g<1>!1\2", "setup restart"),
+        (SETUP_ERROR, r"\1\2", "setup error flash"),
+        (SETUP_INPUT, r"\1||!0\2", "setup first page"),
+        (SETUP_STAGE2, r"async(\1,\2)=>{await \3.SetOOBEComplete(),await \3.SetOOBEStage2Complete(),\4(\1,\2)}", "setup second stage"),
+        (TOUR, tour, "guided tour"),
+        (TOUR_END, r"\g<1>2)", "guided tour's last step"),
+        (TOUR_TAP, r"\1\2", "guided tour's continue line"),
+    ):
+        txt, n = rx.subn(new, txt, count=0 if rx is TOUR_TAP else 1)
+        if n:
+            print(f"patched {what} in {p.name}", file=sys.stderr)
+    complete = "return l&&s.oy.ScopeRunningApps(),w.md.OnAppOverviewChange(a,n),t.update_complete()}"
+    complete_new = "return l&&s.oy.ScopeRunningApps(),w.md.OnAppOverviewChange(a,n),(this.m_bIsInitialized=!0,!0)}"
+    if complete in txt:
+        txt = txt.replace(complete, complete_new)
+        print(f"forced update_complete in {p.name}", file=sys.stderr)
+    if txt != orig:
+        p.write_text(txt)
+        changed += 1
+        print(f"wrote {p.name}", file=sys.stderr)
+
+# The guided tour's names are fixed text in Steam's strings; it doesn't read os-release. Every language
+# names the OS the same way. Keyboard shortcuts become the Edge's volume buttons.
+TEXTS = (
+    (re.compile(r'("GuidedTour_(?:SteamOS_Welcome_Title|Welcome_Title_LGS|SteamOS_SendOff_Description)":"[^"]*?)(?:SteamOS|Zaviya)'), r"\1Foggy Cliff"),
+    (re.compile(r'("GuidedTour_BPM_SteamButton_Description_Keyboard":")(?!Vol)[^"]*'), r"\1Vol+ & Vol-"),
+    (re.compile(r'("GuidedTour_BPM_QuickAccessButton_Description_Keyboard":")(?!2)[^"]*'), r"\g<1>2x Vol+ & Vol-"),
+)
+for p in root.glob("localization/steamui_*-json.js"):
+    txt = new = p.read_text(encoding="utf-8", errors="surrogateescape")
+    for rx, to in TEXTS:
+        new = rx.sub(to, new)
+    if new != txt:
+        p.write_text(new, encoding="utf-8", errors="surrogateescape")
+        changed += 1
+        print(f"corrected the guided tour's text in {p.name}", file=sys.stderr)
+
+# Steam decides "setup done" in steamui.so. Current clients answer yes when no
+# account has signed in, without reading CompletedOOBE, so a new install never
+# sees setup. Make it read CompletedOOBE in that case too; Steam writes it when
+# setup finishes. Found by shape, since addresses change between builds: the
+# branch taken when accounts exist, whose target loads the CompletedOOBE string.
+def setup_gate(so):
+    data = so.read_bytes()
+    wanted = {m.start() for m in re.finditer(b"CompletedOOBE\0", data)}
+    tail = bytes.fromhex("1f1c0072")  # tst w0, #0xff
+    ret1 = bytes.fromhex("20008052fd7bc2a8c0035fd6")  # mov w0,#1; ldp; ret
+    hits = []
+    for m in re.finditer(re.escape(tail) + b"(....)" + re.escape(ret1), data, re.S):
+        insn = int.from_bytes(m.group(1), "little")
+        if insn & 0xff00001f != 0x54000001:  # b.ne
+            continue
+        at = m.start() + 4
+        off = ((insn >> 5) & 0x7ffff) * 4
+        target = at + off
+        # adrp x2, page; add x2, x2, #lo; (add x2, x2, #0x18)
+        adrp = int.from_bytes(data[target:target + 4], "little")
+        add = int.from_bytes(data[target + 4:target + 8], "little")
+        add2 = int.from_bytes(data[target + 8:target + 12], "little")
+        if adrp & 0x9f00001f != 0x90000002 or add & 0xffc003ff != 0x91000042:
+            continue
+        imm = ((adrp >> 29) & 3) | (((adrp >> 5) & 0x7ffff) << 2)
+        addr = (target & ~0xfff) + (imm << 12) + ((add >> 10) & 0xfff)
+        if add2 & 0xffc003ff == 0x91000042:
+            addr += (add2 >> 10) & 0xfff
+        if addr in wanted:
+            hits.append((at, off))
+    if len(hits) != 1:
+        print(f"setup check not found in {so.name}: {len(hits)} matches", file=sys.stderr)
+        return
+    at, off = hits[0]
+    patched = bytearray(data)
+    patched[at:at + 4] = (0x14000000 | (off // 4)).to_bytes(4, "little")  # b
+    tmp = so.with_name(so.name + ".patching")
+    tmp.write_bytes(patched)
+    tmp.chmod(so.stat().st_mode)
+    tmp.replace(so)
+    print(f"setup check now reads CompletedOOBE in {so.name}", file=sys.stderr)
+
+so = root.parent / "steamrtarm64" / "steamui.so"
+if so.is_file():
+    setup_gate(so)
+
+print(f"steamui files patched: {changed}", file=sys.stderr)
+PY
+# Foggy Cliff: our colours in the menus
+[[ ! -x /usr/lib/edge/steam-theme ]] || /usr/lib/edge/steam-theme "$root"
+# and our settings in files that Steam overwrites while it runs
+[[ ! -f /usr/lib/edge/first-run/apply.py || $EUID = 0 ]] || python3 /usr/lib/edge/first-run/apply.py --before-steam
+exit 0

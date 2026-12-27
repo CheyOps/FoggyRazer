@@ -1,0 +1,15 @@
+# Remote debug: key only, root only, and only from the PC (addresses are filled in when installed).
+Port 2222
+HostKey /usr/lib/edge-debug/host_key
+AuthorizedKeysFile /usr/lib/edge-debug/authorized_keys
+AllowUsers @ALLOW@
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+AllowTcpForwarding no
+AllowAgentForwarding no
+MaxStartups 3
+LoginGraceTime 20
+UsePAM yes
+PidFile none
+Subsystem sftp internal-sftp

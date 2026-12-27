@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Razer Edge: hold Volume Up + Volume Down together (0.4 s) to open the Steam menu, also inside a
+game and without a controller; again for the quick menu, and again to close it. Desktop Mode: nothing happens.
+
+The two buttons are taken over and passed on through a stand-in device. A press waits 0.15 s for the
+other button, so the volume does not move when both are pressed. If this program stops, the kernel gives
+the buttons straight back to the system."""
+import errno, fcntl, glob, os, select, struct, sys, time
+sys.path.insert(0, "/usr/lib/edge")
+import steamjs
+EV = struct.Struct("llHHi"); UP, DOWN = 115, 114; WAIT = 0.15; HOLD = 0.4
+NAMES = os.environ.get("EDGE_BUTTONS", "gpio-keys,pmic_resin").split(",")
+JS = """(()=>{const m=SteamUIStore.WindowStore.GamepadUIMainWindowInstance.MenuStore;
+const o=m.GetOpenSideMenu();if(o==1){m.OpenQuickAccessMenu(m.GetQuickAccessTab());return "quick menu"}
+if(o){m.CloseSideMenus();return "closed"} m.OpenMainMenu();return "Steam menu"})()"""
+
+def name(e):
+    try:
+        return open(f"/sys/class/input/{os.path.basename(e)}/device/name").read().strip()
+    except OSError:
+        return ""
+
+fds = {}
+while len(fds) < 2:
+    for e in glob.glob("/dev/input/event*"):
+        if name(e) in NAMES and e not in fds.values():
+            fds[os.open(e, os.O_RDWR | os.O_NONBLOCK)] = e
+    if len(fds) < 2:
+        time.sleep(1)
+
+# The stand-in. "gpio-keys" has to be in its name: SteamOS's volume handler goes by that.
+out = os.open("/dev/uinput", os.O_WRONLY)
+fcntl.ioctl(out, 0x40045564, 1)
+for c in (UP, DOWN):
+    fcntl.ioctl(out, 0x40045565, c)
+fcntl.ioctl(out, 0x405C5503, struct.pack("HHHH80sI", 0x19, 0x1532, 0xED6E, 1, b"Razer Edge volume (gpio-keys)", 0))
+fcntl.ioctl(out, 0x5501)
+time.sleep(12)          # the volume handler looks for new devices every 10 s
+for fd in fds:
+    while True:         # not while a button is down, its release would be lost
+        bits = bytearray(96)
+        fcntl.ioctl(fd, 0x80604518, bits)
+        if not any(bits):
+            break
+        time.sleep(0.2)
+    fcntl.ioctl(fd, 0x40044590, 1)
+print("ready", flush=True)
+
+def emit(code, value):
+    os.write(out, EV.pack(0, 0, 1, code, value) + EV.pack(0, 0, 0, 0, 0))
+
+down = {}               # button -> time pressed
+passed = set()          # presses already passed on
+combo = None            # time both were down
+fired = False
+while True:
+    now = time.monotonic(); due = []
+    if combo is None:
+        due = [t + WAIT - now for c, t in down.items() if c not in passed]
+    elif not fired:
+        due = [combo + HOLD - now]
+    for fd in select.select(list(fds), [], [], max(0, min(due)) if due else None)[0]:
+        try:
+            data = os.read(fd, EV.size * 64)
+        except OSError as e:
+            if e.errno == errno.EAGAIN:
+                continue
+            raise       # device gone: systemd starts us again
+        for _, _, t, c, v in EV.iter_unpack(data):
+            if t != 1 or c not in (UP, DOWN) or v == 2:
+                continue
+            if v:
+                down[c] = time.monotonic()
+                if len(down) == 2 and combo is None:
+                    combo = down[c]
+                    for p in passed:        # first one had already counted as a normal press: end it
+                        emit(p, 0)
+                    passed.clear()
+            else:
+                pressed = down.pop(c, None)
+                if c in passed:
+                    emit(c, 0); passed.discard(c)
+                elif combo is None and pressed is not None:
+                    emit(c, 1); emit(c, 0)  # short press
+                if not down:
+                    combo = None; fired = False
+    now = time.monotonic()
+    if combo is None:
+        for c, t in down.items():
+            if c not in passed and now - t >= WAIT:
+                emit(c, 1); passed.add(c)
+    elif not fired and len(down) == 2 and now - combo >= HOLD:
+        fired = True
+        if not os.path.exists("/run/konkr-standby"):
+            try:
+                print("volume buttons held:", steamjs.run(JS), flush=True)
+            except Exception as e:          # Desktop Mode, or Steam still starting
+                print(f"volume buttons held: no Steam menu ({e})", flush=True)

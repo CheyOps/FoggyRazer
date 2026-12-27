@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Razer Edge safety guard: powers off on sustained overheating or an empty battery.
+Limits: battery >= 45 C for 10 s, any SoC zone >= 95 C for 10 s, <= 3.45 V discharging for 15 s.
+Before that it slows the CPU and GPU down: level 1 from 88 C (battery 41 C), level 2 from 92 C
+(battery 43 C); one level back up per 10 s below 75 C (battery 40 C). The kernel itself already eases off
+from 80 C (trip points in the device tree). The biggest core stays below its top speeds. No voltages are changed.
+Power and charging history: /var/log/edge-power.csv.
+Unreadable sensors for 60 s also power off. Fan speed is nicole-fan's job."""
+import glob, os, subprocess, time
+hits = {"soc": 0, "bat": 0, "low": 0, "none": 0}
+last = 0
+def rd(p):
+    try:
+        return open(p).read().strip()
+    except OSError:
+        return ""
+def num(s):
+    try:
+        return int(s)
+    except ValueError:
+        return None
+CPU = {"policy0": (1804800, 1500000, 1000000), "policy4": (2419200, 1500000, 1000000), "policy7": (2600000, 1500000, 1000000)}
+GPU = (840000000, 540000000, 315000000)
+level = 0; cool = 0; applied = None
+def limit(l):
+    for name, caps in CPU.items():
+        p = f"/sys/devices/system/cpu/cpufreq/{name}/"
+        steps = [int(x) for x in rd(p + "scaling_available_frequencies").split()]
+        ok = [x for x in steps if x <= caps[l]]
+        if ok:
+            wr(p + "scaling_max_freq", max(ok))
+    for p in glob.glob("/sys/class/devfreq/*.gpu/"):
+        wr(p + "max_freq", GPU[l])
+os.makedirs("/run/edge-cap", exist_ok=True)
+def wr(p, v):
+    try:
+        cap = "/run/edge-cap/" + p.split("/")[-2]  # konkrd reads this and stays below it
+        if rd(cap) != str(v):
+            with open(cap + ".new", "w") as f:
+                f.write(str(v))
+            os.replace(cap + ".new", cap)
+        with open(p, "w") as f:
+            f.write(str(v))
+    except OSError as e:
+        print(f"cannot set {p}: {e}", flush=True)
+LOG = "/var/log/edge-power.csv"
+U = "/sys/class/power_supply/qcom-battmgr-usb/"; B = "/sys/class/power_supply/qcom-battmgr-bat/"
+IIO = {k: (glob.glob(f"/sys/bus/iio/devices/*/in_temp_{k}_input") or [""])[0] for k in
+       ("pm8350b_usb_conn_therm", "pm8350_quiet_therm")}
+def power_log(soc, lvl):
+    """One line a minute (10 s for the first 5 min after plugging in): how charging and draining went."""
+    t = rd(U + "usb_type"); kind = t[t.find("[") + 1:t.find("]")] if "[" in t else t
+    row = [time.strftime("%F %T"), rd(U + "online"), kind, rd(U + "voltage_now"), rd(U + "current_now"),
+           rd(U + "current_max"), rd(B + "status"), rd(B + "capacity"), rd(B + "voltage_now"), rd(B + "current_now"),
+           rd(B + "temp"), str(soc), *[rd(p) for p in IIO.values()], str(lvl), str(int(os.path.exists("/run/konkr-standby")))]
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 2_000_000:
+            os.replace(LOG, LOG + ".1")
+        new = not os.path.exists(LOG)
+        with open(LOG, "a") as f:
+            if new:
+                f.write("time,online,type,usb_uV,usb_uA,usb_max_uA,status,percent,bat_uV,bat_uA,bat_dC,soc_mC,usbconn_mC,skin_mC,level,standby\n")
+            f.write(",".join(row) + "\n")
+    except OSError as e:
+        print(f"power log: {e}", flush=True)
+plug = None; plug_t = plog = -1e9
+while True:
+    soc = [v for p in glob.glob("/sys/class/thermal/thermal_zone*/temp") if (v := num(rd(p))) is not None and -40000 < v < 150000]
+    bt = mv = None; discharging = False
+    for d in glob.glob("/sys/class/power_supply/*"):
+        if rd(d + "/type") == "Battery":
+            bt = num(rd(d + "/temp")); mv = num(rd(d + "/voltage_now")); # A weak USB port still says "Charging" while the battery drains: trust the current's sign.
+            discharging = rd(d + "/status") == "Discharging" or (num(rd(d + "/current_now")) or 0) < 0
+    m = max(soc) if soc else None
+    hot = m or 0; b = bt or 0
+    want = 2 if hot >= 92000 or b >= 430 else max(level, 1) if hot >= 88000 or b >= 410 else level
+    cool = cool + 1 if m is not None and m < 75000 and b < 400 else 0
+    if cool >= 5 and want == level and level:
+        want -= 1; cool = 0
+    if want != applied:
+        print(f"speed level {want} (soc={m})", flush=True)
+    level = applied = want
+    if not os.path.exists("/run/konkr-standby"):  # standby holds everything at minimum itself
+        limit(level)  # every round: other services may raise the limits again
+    hits["soc"] = hits["soc"] + 1 if m is not None and m >= 95000 else 0
+    hits["bat"] = hits["bat"] + 1 if bt is not None and bt >= 450 else 0
+    hits["low"] = hits["low"] + 1 if discharging and mv is not None and 0 < mv <= 3450000 else 0
+    hits["none"] = hits["none"] + 1 if m is None else 0
+    why = ("SoC" if hits["soc"] >= 5 else "battery hot" if hits["bat"] >= 5 else "battery empty" if hits["low"] >= 8
+           else "no temperature sensors" if hits["none"] >= 30 else None)
+    if why or time.time() - last > 60 or (m or 0) >= 85000 or (bt or 0) >= 420:
+        print(f"soc={m} battery={bt} uV={mv} {why or ''}", flush=True); last = time.time()
+    now = time.monotonic(); on = rd(U + "online")
+    if on != plug:
+        plug = on; plug_t = now; plog = -1e9
+    if now - plog >= (10 if now - plug_t < 300 else 60) or why:
+        plog = now; power_log(m, level)
+    if why:
+        print(f"SAFETY POWER OFF: {why}", flush=True)
+        subprocess.run(["sync"], timeout=10)
+        subprocess.run(["systemctl", "poweroff", "-i"], timeout=20)
+        time.sleep(25); subprocess.run(["systemctl", "poweroff", "-ff"])
+    time.sleep(2)

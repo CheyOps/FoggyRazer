@@ -1,0 +1,1 @@
+{"name": "foggy-cliff-control", "version": "1.0.0", "description": "Foggy Cliff Control (dist/index.js is hand-written, no build step)", "private": true, "license": "MIT", "type": "module"}

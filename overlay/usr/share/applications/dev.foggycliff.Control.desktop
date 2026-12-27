@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Foggy Cliff Control
+Comment=Speed and fan, buttons, battery and temperatures
+Exec=systemsettings kcm_foggycliff
+Icon=preferences-system-performance
+Categories=Settings;System;

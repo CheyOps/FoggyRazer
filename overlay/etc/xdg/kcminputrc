@@ -1,0 +1,6 @@
+[Libinput][Defaults]
+PointerAccelerationProfile=1
+# Razer Edge: Desktop Mode turns touches with the picture by itself, so cancel the
+# Game Mode correction from /usr/lib/udev/rules.d/72-edge-touch.rules here.
+[Libinput][0][0][FocalTech FT3658S Touchscreen]
+CalibrationMatrix=1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1

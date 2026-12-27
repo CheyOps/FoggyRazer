@@ -1,0 +1,5 @@
+#!/bin/sh
+# System Settings without the on-screen keyboard opening at once: see src/settings-focus/settings-focus.c in the project
+L=/usr/lib/edge/arm64/libedge-settings-focus.so
+[ ! -r $L ] || export LD_PRELOAD=$L
+exec /usr/bin/systemsettings "$@"

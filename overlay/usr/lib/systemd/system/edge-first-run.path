@@ -1,0 +1,12 @@
+[Unit]
+Description=Razer Edge: first Steam sign-in, or a game was installed
+StartLimitIntervalSec=0
+
+[Path]
+PathChanged=/home/steamos/.local/share/Steam/userdata
+PathChanged=/home/steamos/.local/share/Steam/config
+PathChanged=/home/steamos/.local/share/Steam/steamapps
+PathChanged=/home/steamos/.local/share/Steam/steamapps/compatdata
+
+[Install]
+WantedBy=multi-user.target

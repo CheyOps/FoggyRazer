@@ -1,0 +1,95 @@
+nicole: finish power role swaps: do not turn the OTG switch back on after SINK, re-read a stale status
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -91,6 +91,8 @@
+ 	struct gpio_desc *ocp_gpio;
+ 	struct phy *hsphy;
+ 	struct delayed_work hsphy_work;
++	struct delayed_work recheck_work;
++	unsigned int recheck_tries;
+ 	u32 battmgr_notification;
+ 	bool recheck;
+ 
+@@ -235,6 +237,8 @@
+ {
+ 	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
+ 	bool connected = UCSI_CONSTAT(con, CONNECTED);
++	u32 notification = READ_ONCE(ucsi->battmgr_notification);
++	bool sourcing = connected && UCSI_CONSTAT(con, PWR_DIR) == TYPEC_SOURCE;
+ 	int orientation;
+ 
+ 	/*
+@@ -259,12 +263,26 @@
+ 	/*
+ 	 * nicole: the OTG switch is on while we source VBUS (Razer's ucsi.c),
+ 	 * and stays off after an over-current until the next plug.
++	 *
++	 * During a power role swap (a charger behind a gamepad) the PPM still
++	 * reports the old direction when the ADSP has already announced SINK.
++	 * Never drive VBUS against that announcement, or the swap cannot finish,
++	 * and read the status again until it has caught up.
+ 	 */
+-	if (ucsi->otg_gpio && con->num == 1)
++	if (ucsi->otg_gpio && con->num == 1) {
+ 		gpiod_set_value_cansleep(ucsi->otg_gpio,
+-					 connected && UCSI_CONSTAT(con, PWR_DIR) == TYPEC_SOURCE &&
++					 sourcing && notification != BATTMGR_NOTIF_USB_SINK &&
+ 					 !(ucsi->ocp_gpio && gpiod_get_value_cansleep(ucsi->ocp_gpio)));
+ 
++		if (connected && ucsi->recheck_tries &&
++		    ((sourcing && notification == BATTMGR_NOTIF_USB_SINK) ||
++		     (!sourcing && notification == BATTMGR_NOTIF_USB_SOURCE))) {
++			ucsi->recheck_tries--;
++			mod_delayed_work(system_dfl_wq, &ucsi->recheck_work,
++					 msecs_to_jiffies(300));
++		}
++	}
++
+ 	/*
+ 	 * nicole: the ADSP's charger detection leaves the HS PHY non-driving
+ 	 * a few ms after a sink attach; give the datapath back once it is done.
+@@ -425,6 +443,20 @@
+ 	if (!ucsi->ucsi_registered)
+ 		return;
+ 
++	ucsi->recheck_tries = 10;
++	ucsi->recheck = true;
++	ucsi_connector_change(ucsi->ucsi, 1);
++}
++
++/* nicole: the status did not match the last SINK/SOURCE announcement yet */
++static void pmic_glink_ucsi_recheck_work(struct work_struct *work)
++{
++	struct pmic_glink_ucsi *ucsi = container_of(to_delayed_work(work),
++						    struct pmic_glink_ucsi, recheck_work);
++
++	if (!ucsi->ucsi_registered)
++		return;
++
+ 	ucsi->recheck = true;
+ 	ucsi_connector_change(ucsi->ucsi, 1);
+ }
+@@ -492,6 +524,7 @@
+ 	cancel_work_sync(&ucsi->notify_work);
+ 	cancel_work_sync(&ucsi->register_work);
+ 	cancel_work_sync(&ucsi->battmgr_work);
++	cancel_delayed_work_sync(&ucsi->recheck_work);
+ 	cancel_delayed_work_sync(&ucsi->hsphy_work);
+ 
+ 	/* Protect to make sure we're not in a middle of a transaction from a glink callback */
+@@ -536,6 +569,7 @@
+ 	INIT_WORK(&ucsi->notify_work, pmic_glink_ucsi_notify);
+ 	INIT_WORK(&ucsi->register_work, pmic_glink_ucsi_register);
+ 	INIT_WORK(&ucsi->battmgr_work, pmic_glink_ucsi_battmgr_work);
++	INIT_DELAYED_WORK(&ucsi->recheck_work, pmic_glink_ucsi_recheck_work);
+ 	INIT_DELAYED_WORK(&ucsi->hsphy_work, pmic_glink_ucsi_hsphy_work);
+ 	init_completion(&ucsi->read_ack);
+ 	init_completion(&ucsi->write_ack);
+@@ -645,6 +679,7 @@
+ 	disable_work_sync(&ucsi->notify_work);
+ 	disable_work_sync(&ucsi->register_work);
+ 	disable_work_sync(&ucsi->battmgr_work);
++	disable_delayed_work_sync(&ucsi->recheck_work);
+ 
+ 	/* register_work may have unregistered the instance already */
+ 	if (ucsi->ucsi_registered) {

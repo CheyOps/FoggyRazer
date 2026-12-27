@@ -1,0 +1,10 @@
+{
+    "KPlugin": {
+        "Description": "Speed and fan, volume-button menu, battery, temperatures and device information",
+        "Icon": "preferences-system-performance",
+        "Name": "Foggy Cliff Control"
+    },
+    "X-KDE-Keywords": "fan,speed,performance,quiet,temperature,battery,charging,cpu,processor,memory,ram,storage,disk,volume buttons,edge",
+    "X-KDE-System-Settings-Parent-Category": "rootcategory",
+    "X-KDE-Weight": 5
+}

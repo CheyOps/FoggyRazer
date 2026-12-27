@@ -1,0 +1,10 @@
+# The startup picture while Steam loads: without it Game Mode is black for about 20 seconds.
+[Unit]
+Description=Foggy Cliff startup picture
+After=gamescope-session.service
+PartOf=gamescope-session.service
+
+[Service]
+ExecStart=/usr/lib/steamos-arm/zaviya-splash --window
+Nice=5
+TimeoutStopSec=2

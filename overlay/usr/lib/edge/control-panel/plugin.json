@@ -1,0 +1,8 @@
+{
+  "name": "Foggy Cliff Control",
+  "author": "CheyOps Research",
+  "flags": [],
+  "api_version": 1,
+  "version": "1.0.0",
+  "publish": {"tags": ["power", "display"], "description": "Sleep, screen, speed and buttons on the Razer Edge.", "image": ""}
+}

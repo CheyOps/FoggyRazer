@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Foggy Cliff's colours in Steam's own menus: steam-theme [steamui folder] | --undo
+Steam's cool greys and blues in its style files become night blue and violet. Runs before every Steam
+start (from sm8550-patch-steamui), does nothing when it's already done, keeps the originals in
+~/.local/share/foggy-cliff/steam-css. /etc/foggy-cliff/no-steam-theme turns it off."""
+import colorsys, os, re, shutil, sys
+from pathlib import Path
+MARK = "/*foggy-cliff 1*/"
+undo = "--undo" in sys.argv or Path("/etc/foggy-cliff/no-steam-theme").exists()
+arg = [a for a in sys.argv[1:] if a[0] != "-"]
+root = Path(arg[0] if arg else "/home/steamos/.local/share/Steam/steamui")
+keep = root.parent.parent / "foggy-cliff/steam-css"
+
+def turn(r, g, b):
+    h, l, s = colorsys.rgb_to_hls(r / 255, g / 255, b / 255); h *= 360
+    if max(r, g, b) - min(r, g, b) < 3 or not 192 <= h <= 236: return None
+    if min(r, g, b) == 0x14 and max(r, g, b) == 0x6E: return None      # colours people picked for their profile
+    if s > .55 and l > .2: h, s, l = 257, s * .88, min(.82, l + .1)    # accents: violet like the moon
+    else: h, s = 249, min(.42, s * 1.55 + .05)                         # surfaces and quiet text
+    return tuple(round(v * 255) for v in colorsys.hls_to_rgb(h / 360, l, s))
+
+def hexa(m):
+    t = m[1]; full = t if len(t) > 4 else "".join(c * 2 for c in t)
+    if len(full) not in (6, 8): return m[0]
+    c = turn(*(int(full[i:i + 2], 16) for i in (0, 2, 4)))
+    return "#%02x%02x%02x" % c + full[6:] if c else m[0]
+def rgb(m):
+    c = turn(*(min(255, int(m[i])) for i in (2, 4, 6)))
+    return f"{m[1]}{c[0]}{m[3]}{c[1]}{m[5]}{c[2]}" if c else m[0]
+
+done = 0
+for p in sorted((root / "css").glob("*.css")):
+    old = p.read_text(errors="surrogateescape"); mine = old.startswith("/*foggy-cliff"); o = keep / p.name
+    if undo:
+        if mine and o.exists(): shutil.copy2(o, p); done += 1
+        continue
+    if old.startswith(MARK): continue
+    if mine:
+        if not o.exists(): continue
+        old = o.read_text(errors="surrogateescape")
+    else: keep.mkdir(parents=True, exist_ok=True); shutil.copy2(p, o)
+    new = re.sub(r"#([0-9a-fA-F]{3,8})\b(?=[^{}]*[;}])", hexa, old)
+    new = re.sub(r"(rgba?\(\s*)(\d+)(\s*[, ]\s*)(\d+)(\s*[, ]\s*)(\d+)\b", rgb, new)
+    t = p.with_name(p.name + ".new"); t.write_text(MARK + new, errors="surrogateescape"); shutil.copystat(p, t); os.replace(t, p); done += 1
+print(f"steam-theme: {done} style files {'restored' if undo else 'changed'}", file=sys.stderr)

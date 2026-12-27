@@ -1,0 +1,11 @@
+#!/bin/bash
+# Makes controllers work in old 32-bit Linux games. Steam launch option:  /usr/lib/edge/pad32 %command%
+# 1. Old games carry their own SDL2, which doesn't know Steam's virtual pad: describe it.
+# 2. Input events are garbled on the way through the x86 translator: see src/input32/input32.c.
+# Steam's x86 tool clears LD_PRELOAD, so it is set right in front of the game (after the last "--").
+export SDL_GAMECONTROLLERCONFIG="03000000de280000ff11000001000000,Steam Virtual Gamepad,a:b0,b:b1,x:b2,y:b3,back:b6,start:b7,guide:b8,leftshoulder:b4,rightshoulder:b5,leftstick:b9,rightstick:b10,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,dpup:h0.1,dpleft:h0.8,dpdown:h0.4,dpright:h0.2,${SDL_GAMECONTROLLERCONFIG:+
+$SDL_GAMECONTROLLERCONFIG}"
+a=("$@"); at=-1
+for i in "${!a[@]}"; do [ "${a[i]}" = -- ] && at=$i; done
+[ $at -lt 0 ] && exec "$@"
+exec "${a[@]:0:at+1}" /usr/bin/env LD_PRELOAD=/run/host/usr/lib/edge/i386/libedge-input32.so "${a[@]:at+1}"

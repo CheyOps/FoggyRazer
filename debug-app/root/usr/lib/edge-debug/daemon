@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Razer Edge remote debug. Encrypted (SSH) access for one PC, port 2222.
+It runs the SSH server itself and shows that it is on; without this program there is no access:
+- Game Mode: a red sign on Steam's screens and menus. Tap it for "Turn off" and "Uninstall".
+- Desktop Mode: a notification with the same two buttons that keeps coming back.
+- A notice, also inside games, whenever the PC connects."""
+import json, os, signal, subprocess, sys, time
+sys.path.insert(0, "/usr/lib/edge")
+import steamjs
+D = "/usr/lib/edge-debug"
+ssh = subprocess.Popen(["/usr/bin/sshd", "-D", "-e", "-f", f"{D}/sshd_config"])
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+BADGE = """(()=>{const T=%s;let b=document.getElementById("edge-debug");
+if(!b){b=document.createElement("div");b.id="edge-debug";
+b.style.cssText="position:fixed;top:2px;left:38%%;transform:translateX(-50%%);z-index:2147483647;background:#c62828;color:#fff;font:600 11px sans-serif;line-height:16px;border-radius:10px;padding:2px 12px;pointer-events:auto;cursor:pointer;text-align:center;white-space:nowrap";
+const t=document.createElement("div");t.id="edge-debug-t";const m=document.createElement("div");m.style.cssText="display:none;margin:10px 0 6px";
+for(const[a,l]of[["off","Turn off"],["uninstall","Uninstall"],["","Close"]]){const x=document.createElement("span");x.textContent=l;
+x.style.cssText="display:inline-block;font-size:13px;margin:0 6px;padding:10px 18px;border-radius:6px;background:"+(a?"#fff;color:#c62828":"#8e1b1b;color:#fff");
+x.onclick=e=>{e.stopPropagation();if(a){window.__edgeDebug=a;m.textContent="One moment..."}else m.style.display="none"};m.append(x)}
+b.append(t,m);let z;b.onclick=()=>{const o=m.style.display=="none";m.style.display=o?"block":"none";clearTimeout(z);if(o)z=setTimeout(()=>{m.style.display="none"},8000)};document.body.append(b)}
+document.getElementById("edge-debug-t").textContent=T;const r=window.__edgeDebug||"";window.__edgeDebug="";return r})()"""
+GONE = 'document.getElementById("edge-debug")?.remove()'
+WINDOWS = ("Steam Big Picture Mode", "MainMenu_uid2", "QuickAccess_uid2")
+TOAST = """SteamClient.ClientNotifications.DisplayClientNotification(1,JSON.stringify({title:"Remote debug",body:%s,state:"ingame",steamid:""}),()=>{})"""
+
+def sh(*a, **k):
+    return subprocess.run(a, capture_output=True, text=True, **k).stdout.strip()
+
+def everywhere(js):
+    got = ""
+    for w in WINDOWS:
+        try:
+            got = steamjs.run(js, w) or got
+        except Exception:
+            pass            # that window is not there right now
+    return got
+
+def act(what):
+    if what in ("off", "uninstall"):
+        print("asked on the Edge:", what, flush=True)
+        everywhere(GONE)
+        subprocess.run(["systemd-run", "--collect", "--quiet", "/usr/bin/edge-debug", what])
+        time.sleep(30)
+
+note = None; was = 0
+try:
+    while True:
+        if ssh.poll() is not None:
+            sys.exit("the SSH server stopped")
+        ip = next((w.split("/")[0] for w in sh("ip", "-br", "-4", "addr", "show", "wlan0").split() if "/" in w), "no Wi-Fi")
+        n = len(sh("ss", "-Htn", "state", "established", "sport = :2222").splitlines())
+        text = f"REMOTE DEBUG ON  ·  {ip}  ·  " + ("PC connected" if n else "no PC connected")
+        if not os.path.exists("/run/konkr-standby"):
+            act(everywhere(BADGE % json.dumps(text)))
+            if n and not was:
+                try:
+                    steamjs.run(TOAST % json.dumps(f"The PC connected ({ip})"))
+                except Exception:
+                    pass
+            if sh("pgrep", "-x", "plasmashell"):
+                if note is None or note.poll() is not None:
+                    if note is not None:
+                        act(note.stdout.read().strip()); time.sleep(20)
+                    note = subprocess.Popen(["sudo", "-u", "steamos", "XDG_RUNTIME_DIR=/run/user/1000", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                        "notify-send", "-u", "critical", "-a", "Razer Edge", "-A", "off=Turn off", "-A", "uninstall=Uninstall",
+                        "Remote debug is ON", f"A PC can control this device over Wi-Fi ({ip})."], stdout=subprocess.PIPE, text=True)
+            elif note is not None:
+                note.terminate(); note = None
+        was = n
+        time.sleep(3)
+finally:
+    ssh.terminate(); everywhere(GONE)
+    if note is not None:
+        note.terminate()

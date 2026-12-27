@@ -1,0 +1,1767 @@
+#!/usr/bin/env python3
+# Foggy Cliff: changed (December 2026) from Zaviya's version, GPL-2.0: stays below the Edge's heat limits, less work in standby.
+"""konkrd — KONKR Pocket FIT platform daemon (Zaviya).
+
+Fixes the platform-side gaps that make Linux slower than Android on this
+handheld and wires up the extra buttons:
+
+  fan      The stock DT pins the pwm-fan at 70/255 forever (0500-set-boot-fanspeed)
+           and the DT trips are not bound to it, so the SoC heat-soaks and
+           LMh throttles CPU/GPU. konkrd runs a real temperature curve.
+  profiles silent / balanced / turbo: fan curve, GPU floor/ceiling, how hard
+           game threads are boosted. Cycled by the Performance button.
+  games    threads of Steam-launched games (descendants of `reaper
+           SteamLaunch`) are kept off the Cortex-A520 little cores and get a
+           uclamp.min boost so schedutil ramps the big cores immediately —
+           what Android's game mode / WALT does for GameNative.
+  gpu      devfreq polling 50 ms → 16 ms so the GPU clock follows frame load.
+  buttons  F13/F14 from the InputPlumber keyboard (MCU extra buttons, see
+           konkr_pocketfit_sysbtn.yaml) run configurable actions.
+  leds     power LED: profile colour flash, then charge state.
+
+Config: /etc/konkrd.conf   State: /var/lib/konkrd/state.json
+Control: konkrctl (sends SIGHUP after editing state).
+"""
+from __future__ import annotations
+
+import configparser
+import ctypes
+import errno
+import glob
+import json
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+# Steam's TDP slider and manual GPU clock, on top of the profile (shared with
+# the other device daemon).
+sys.path.insert(0, "/usr/lib/steamos-arm")
+try:
+    import power_limits
+except ImportError:
+    power_limits = None
+
+CONF = "/etc/konkrd.conf"
+STATE_DIR = "/var/lib/konkrd"
+STATE = f"{STATE_DIR}/state.json"
+PROFILES = ("silent", "balanced", "turbo")
+
+# temp °C → pwm 0..255, linearly interpolated
+# Every curve starts at a quiet spin (51) instead of off: a fan that keeps
+# stopping and starting is louder than one that never stops.
+FAN_CURVES = {
+    # Silent leans on the chip's headroom (it throttles past ~100 °C).
+    "silent":   [(65, 51), (76, 77), (82, 102), (88, 153), (94, 204), (98, 255)],
+    "balanced": [(55, 51), (72, 77), (78, 102), (84, 153), (90, 204), (96, 255)],
+    "turbo":    [(45, 51), (66, 77), (74, 102), (80, 153), (85, 204), (90, 255)],
+}
+# fraction of the GPU OPP range: (floor, ceiling)
+GPU_RANGE = {"silent": (0.0, 0.75), "balanced": (0.0, 1.0), "turbo": (0.35, 1.0)}
+# per-thread uclamp.min for game threads (0..1024)
+GAME_UCLAMP = {"silent": 0, "balanced": 256, "turbo": 512}
+# The Steam UI path. Mainline EAS parks these bursty, light threads on the
+# Cortex-A520s (capacity 216 vs 855 on the big cores) — gamescope and
+# Xwayland were measured on cpu1 — which makes every menu feel laggy.
+# Android keeps the foreground app on big cores; do the same.
+UI_COMMS = {"gamescope-wl", "Xwayland", "steam", "steamwebhelper",
+            "gamescopereaper", "mangoapp", "inputplumber",
+            # Desktop Mode: same problem, compositor + shell on the A520s
+            "kwin_wayland", "kwin_x11", "plasmashell", "krunner",
+            "konsole", "dolphin", "plasma-discover", "systemsettings",
+            # Discover installs: the pull, the checksumming and the deploy
+            # (comm is truncated to 15 chars)
+            "flatpak", "flatpak-system-", "flatpak-session", "ostree"}
+UI_UCLAMP = {"silent": 128, "balanced": 200, "turbo": 300}
+# Disk priority (BFQ honours it). The microSD does ~1.6 MB/s of 4K writes;
+# a Steam download from the `steam` client process must not queue ahead of
+# the UI's and the game's reads.
+IOPRIO_CLASS_BE = 2
+IO_UI, IO_GAME, IO_DOWNLOAD = 0, 2, 7          # best-effort levels, 0 = highest
+IO_LOW_COMMS = {"steam"}                       # does the downloading/installing
+SYS_IOPRIO_SET = 30                            # aarch64
+IOPRIO_WHO_PROCESS = 1
+
+
+def set_ioprio(pid: int, level: int) -> None:
+    _libc.syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, pid, (IOPRIO_CLASS_BE << 13) | level)
+PROFILE_RGB = {"silent": (0, 90, 255), "balanced": (0, 255, 60), "turbo": (255, 30, 0)}
+
+EV_KEY = 1
+KEY_F13, KEY_F14, KEY_F15 = 183, 184, 185
+KEY_F24 = 194                      # AYN Thor: AYN key (InputPlumber keyboard)
+INPUT_EVENT = struct.Struct("llHHi")
+
+
+def log(msg: str) -> None:
+    print(f"konkrd: {msg}", flush=True)
+
+
+def rd(path: str, default: str = "") -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return default
+
+
+def wr(path: str, value) -> bool:
+    # Razer Edge: never go above the thermal limits set by /usr/lib/edge/guard.
+    if path.endswith("/scaling_max_freq") or path.endswith("/max_freq"):
+        cap = rd("/run/edge-cap/" + path.split("/")[-2])
+        if cap.isdigit() and str(value).isdigit():
+            value = min(int(value), int(cap))
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(str(value))
+        return True
+    except OSError:
+        return False
+
+
+# Razer Edge: Steam's power limit writes the same files directly; keep it below the thermal limits too.
+if power_limits:
+    power_limits._wr = wr
+
+
+# ---------------------------------------------------------------- state ----
+def load_state() -> dict:
+    try:
+        with open(STATE, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except (OSError, ValueError):
+        st = {}
+    st.setdefault("profile", "balanced")
+    st.setdefault("rgb", {"mode": "static", "color": "ff3c00", "brightness": 160})
+    st.setdefault("fan", {"mode": "auto", "fixed": 50, "boost": False})
+    st.setdefault("power_led", True)
+    st.setdefault("menu_clicks", True)
+    st.setdefault("buttons", {"F13": "rgb-next", "F14": "profile-next"})
+    if st["rgb"].get("mode") == "rainbow":
+        st["rgb"]["mode"] = "static"
+    if st["profile"] not in PROFILES:
+        st["profile"] = "balanced"
+    return st
+
+
+def save_state(st: dict) -> None:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh, indent=2)
+    os.replace(tmp, STATE)
+
+
+def load_conf() -> configparser.ConfigParser:
+    cp = configparser.ConfigParser()
+    cp.read_dict({
+        "buttons": {"F13": "rgb-next", "F14": "profile-next", "F15": "none"},
+        "fan": {"enabled": "yes", "min_pwm": "0", "failsafe_pwm": "180"},
+        "games": {"boost": "yes", "avoid_little_cores": "yes"},
+        "controller": {"mode": "default"},
+    })
+    cp.read(CONF)
+    return cp
+
+
+# ------------------------------------------------------------------ fan ----
+# pwmfan: stock DT fans (Pocket FIT, SM8550). nx669j_fan: REDMAGIC 6 fan MCU.
+FAN_HWMON_NAMES = ("pwmfan", "nx669j_fan")
+
+
+def find_fan() -> str | None:
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if rd(f"{d}/name") in FAN_HWMON_NAMES:
+            return d
+    return None
+
+
+def soc_temp_c() -> float:
+    """Hottest CPU/GPU tsens zone, °C."""
+    hottest = None
+    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+        t = rd(f"{z}/type")
+        if not (t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t):
+            continue
+        try:
+            value = int(rd(f"{z}/temp")) / 1000.0
+            if -20 <= value <= 150:
+                hottest = value if hottest is None else max(hottest, value)
+        except ValueError:
+            pass
+    if hottest is None:
+        raise RuntimeError("no valid CPU/GPU temperature sensor")
+    return hottest
+
+
+def curve_temp_c() -> tuple[float, float]:
+    """(what the fan curve follows, the hottest zone), °C. The curve follows
+    the mean of the three hottest CPU/GPU zones: one core alone runs several
+    degrees over the rest and jumps with every burst, which kept the fan
+    hunting and loud. The single hottest still drives the safety rules."""
+    temps = []
+    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+        t = rd(f"{z}/type")
+        if not (t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t):
+            continue
+        try:
+            value = int(rd(f"{z}/temp")) / 1000.0
+        except ValueError:
+            continue
+        if -20 <= value <= 150:
+            temps.append(value)
+    if not temps:
+        raise RuntimeError("no valid CPU/GPU temperature sensor")
+    top = sorted(temps, reverse=True)[:3]
+    return sum(top) / len(top), top[0]
+
+
+def hottest_zone() -> str:
+    best, name = -1.0, "?"
+    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+        t = rd(f"{z}/type")
+        if not (t.startswith("cpu") or t.startswith("gpu") or "gpuss" in t):
+            continue
+        try:
+            v = int(rd(f"{z}/temp", "0")) / 1000.0
+        except ValueError:
+            continue
+        if v > best:
+            best, name = v, t
+    return name
+
+
+# The network Wi-Fi is on and its channel, for konkr-sleep: NetworkManager
+# drops the connection as soon as a sleep is asked for, so after waking it
+# needs a full scan (12 s with a DFS channel in it) before it can reconnect.
+# Scanning just this channel first gets it back in about a second.
+WIFI_LAST = "/run/konkr/wifi-last"
+
+
+def record_wifi() -> None:
+    try:
+        out = subprocess.run(["iw", "dev", "wlan0", "link"], capture_output=True,
+                             text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    ssid = freq = ""
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("SSID: "):
+            ssid = line[6:]
+        elif line.startswith("freq: "):
+            freq = line[6:].split(".")[0]
+    if not ssid or not freq.isdigit():
+        return
+    try:
+        os.makedirs(os.path.dirname(WIFI_LAST), exist_ok=True)
+        with open(WIFI_LAST + ".tmp", "w") as f:
+            f.write(f"{freq}\n{ssid}\n")
+        os.replace(WIFI_LAST + ".tmp", WIFI_LAST)
+    except OSError:
+        pass
+
+
+def curve_pwm(curve, temp: float) -> int:
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    for (t0, p0), (t1, p1) in zip(curve, curve[1:]):
+        if temp <= t1:
+            return int(p0 + (p1 - p0) * (temp - t0) / (t1 - t0))
+    return curve[-1][1]
+
+
+# The fan moves every FAN_STEP_S: towards the curve by at most FAN_UP up and
+# FAN_DOWN down, in steps of FAN_QUANTUM, following a smoothed temperature.
+# Slow down, quicker up, and no small corrections is what keeps it from
+# hunting. Only DANGER_C skips the ramp.
+FAN_STEP_S = 3.0
+FAN_QUANTUM = 8
+# Reaction (Zaviya Control): (smoothing, most up, most down) per step.
+FAN_REACTION = {
+    "gentle":  (0.6, 20, 4),
+    "calm":    (0.5, 36, 6),
+    "quick":   (0.35, 64, 12),
+    "instant": (0.2, 255, 32),
+}
+# A fan that may stop starts again this far above its stop temperature.
+FAN_STOP_HYST_C = 3
+FAN_STATUS = "/run/konkr/fan.json"
+DANGER_C = 100
+# Waking from s2idle runs every core flat out for a moment: the fan holds its
+# speed this long after a resume.
+RESUME_SETTLE_S = 8.0
+
+FIXED_OVERRIDE_ON_C = 90
+FIXED_OVERRIDE_OFF_C = 82
+# Standby (konkr-standby, screen off): off while cool, so it doesn't drain
+# the battery overnight (Pocket S2), a quiet spin while warm, and half speed
+# once hot so the device doesn't cook in a bag.
+STANDBY_FAN_OFF_C = 45
+STANDBY_FAN_HOT_C = 55
+STANDBY_PWM = 51
+STANDBY_HOT_PWM = 128
+
+
+def game_fan(st: dict) -> dict | None:
+    """The fan settings in force: the running game's own (state "fan_games",
+    set in Zaviya Control) over the global ones. A game entry is either
+    {"curve": "silent"|"balanced"|"turbo"} or {"mode": "fixed", "fixed": n};
+    fan boost still wins."""
+    glob_fan = {**(st.get("fan") or {}), "curves": st.get("fan_curves") or {}}
+    entry = (st.get("fan_games") or {}).get(str(CURRENT_APPID)) if CURRENT_APPID else None
+    if not entry:
+        return glob_fan
+    out = {k: glob_fan.get(k) for k in ("boost", "reaction", "stop_below", "charging_min", "curves")}
+    if entry.get("mode") == "fixed":
+        out.update(mode="fixed", fixed=int(entry.get("fixed", 50)))
+    else:
+        out.update(mode="auto", curve=entry.get("curve", ""))
+    return out
+
+
+def on_charger() -> bool:
+    for d in glob.glob("/sys/class/power_supply/*"):
+        if rd(f"{d}/type") not in ("Battery", "") and rd(f"{d}/online") == "1":
+            return True
+    return False
+
+
+def custom_curve(points) -> list | None:
+    """A curve from Zaviya Control ([temp °C, speed %] pairs) as pwm
+    points, sorted, with the speed never dropping as the temperature rises."""
+    try:
+        pts = sorted((max(20, min(105, int(t))), max(0, min(100, int(p)))) for t, p in points)
+    except (TypeError, ValueError):
+        return None
+    out = []
+    for t, pct in pts:
+        if out and t <= out[-1][0]:
+            continue
+        out.append((t, max(round(pct * 2.55), out[-1][1] if out else 0)))
+    return out if len(out) >= 2 else None
+
+
+def fan_curve(name: str, curves: dict) -> list | None:
+    if name in FAN_CURVES:
+        return FAN_CURVES[name]
+    return custom_curve(curves.get(name) or []) if name else None
+
+
+class Fan:
+    def __init__(self, conf):
+        self.dir = find_fan()
+        self.enabled = conf.getboolean("fan", "enabled") and self.dir is not None
+        self.min_pwm = conf.getint("fan", "min_pwm")
+        self.failsafe = conf.getint("fan", "failsafe_pwm")
+        self.cur = -1
+        self.smooth = None
+        self.next_step = 0.0
+        self.stopped = False
+        self.hot_override = False
+        self.slept = None
+        self.settle_until = 0.0
+        if self.enabled:
+            wr(f"{self.dir}/pwm1_enable", 1)
+            log(f"fan: {self.dir}")
+        elif self.dir is None:
+            log("fan: no fan hwmon found")
+
+    def tick(self, profile: str, fan: dict | None = None, standby: bool = False) -> None:
+        if not self.enabled:
+            return
+        fan = fan or {}
+        # Time spent asleep shows as CLOCK_BOOTTIME pulling ahead of
+        # CLOCK_MONOTONIC: just woke up, so let the resume burst pass.
+        slept = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+        if self.slept is not None and slept - self.slept > 1.0:
+            self.settle_until = time.monotonic() + RESUME_SETTLE_S
+        self.slept = slept
+        try:
+            follow, raw = curve_temp_c()
+        except RuntimeError:
+            wr(f"{self.dir}/pwm1", 255)
+            self.cur = 255
+            self.smooth = None
+            return
+        if standby and raw < DANGER_C:
+            step = (0 if raw < STANDBY_FAN_OFF_C else
+                    STANDBY_PWM if raw < STANDBY_FAN_HOT_C else STANDBY_HOT_PWM)
+            if step != self.cur and wr(f"{self.dir}/pwm1", step):
+                log(f"fan: standby, {raw:.0f} C -> pwm {step}")
+                self.cur = step
+            # the curve picks up from here on wake
+            self.smooth = raw
+            return
+        # Safety: never hold a low fixed speed when hot. Latched with
+        # hysteresis: under load the SoC sits right at 90 °C, and flipping
+        # every tick between the fixed speed and the curve (100 % there) made
+        # the fan pulse (user report, v1.1).
+        if fan.get("mode") == "fixed":
+            if not self.hot_override and raw >= FIXED_OVERRIDE_ON_C:
+                self.hot_override = True
+                log(f"fan: {raw:.0f} C, overriding the fixed speed until {FIXED_OVERRIDE_OFF_C} C")
+            elif self.hot_override and raw <= FIXED_OVERRIDE_OFF_C:
+                self.hot_override = False
+                log(f"fan: {raw:.0f} C, back to the fixed speed")
+            if self.hot_override:
+                fan = {**fan, "mode": "auto"}
+        else:
+            self.hot_override = False
+        if fan.get("mode") == "fixed":
+            step = max(0, min(255, int(int(fan.get("fixed", 50)) * 2.55)))
+            if step != self.cur and wr(f"{self.dir}/pwm1", step):
+                log(f"fan: fixed {fan.get('fixed')}% -> pwm {step}")
+                self.cur = step
+            return
+        # a game's own curve or one picked in Zaviya Control, else the
+        # profile's; boost wins over both
+        name = "turbo" if fan.get("boost") else fan.get("curve") or profile
+        curve = fan_curve(name, fan.get("curves") or {}) or FAN_CURVES[profile]
+        smoothing, up, down = FAN_REACTION.get(fan.get("reaction"), FAN_REACTION["calm"])
+        stop_below = int(fan.get("stop_below") or 0)
+        # plugged in, the fan may keep a speed of its own (the charger heats
+        # the battery as much as a game does)
+        floor = round(int(fan.get("charging_min") or 0) * 2.55)
+        if floor and on_charger():
+            stop_below = 0
+        else:
+            floor = 0
+        now = time.monotonic()
+        if now < self.settle_until and raw < DANGER_C:
+            return
+        if raw >= DANGER_C:
+            want = 255
+        elif now < self.next_step:
+            return
+        else:
+            self.smooth = follow if self.smooth is None else (
+                smoothing * self.smooth + (1 - smoothing) * follow)
+            self.stopped = bool(stop_below) and self.smooth < stop_below + (
+                FAN_STOP_HYST_C if self.stopped else 0)
+            target = 0 if self.stopped else max(self.min_pwm, floor, curve_pwm(curve, self.smooth))
+            want = target
+            if self.cur >= 0 and not self.stopped:
+                want = max(self.cur - down, min(self.cur + up, want))
+            if want:
+                want = min(255, max(FAN_QUANTUM, round(want / FAN_QUANTUM) * FAN_QUANTUM))
+            self.status(name, target)
+        self.next_step = now + FAN_STEP_S
+        if want != self.cur and wr(f"{self.dir}/pwm1", want):
+            if abs(want - self.cur) >= 40 or self.cur < 0:
+                log(f"fan: {self.smooth or follow:.1f} C (hottest {raw:.0f} C, {hottest_zone()}) -> pwm {want}")
+            self.cur = want
+
+    def status(self, name: str, target: int) -> None:
+        """What the fan is doing, for Zaviya Control's graph."""
+        try:
+            os.makedirs(os.path.dirname(FAN_STATUS), exist_ok=True)
+            with open(FAN_STATUS + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump({"curve": name, "temp": round(self.smooth, 1),
+                           "pwm": max(self.cur, 0), "target": target}, fh)
+            os.replace(FAN_STATUS + ".tmp", FAN_STATUS)
+        except OSError:
+            pass
+
+    def failsafe_now(self) -> None:
+        if self.dir:
+            wr(f"{self.dir}/pwm1", self.failsafe)
+
+
+def shutting_down() -> bool:
+    try:
+        r = subprocess.run(["systemctl", "is-system-running"], capture_output=True,
+                           text=True, timeout=2)
+        return r.stdout.strip() == "stopping"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# ------------------------------------------------------------------ gpu ----
+def gpu_devfreq() -> str | None:
+    for d in glob.glob("/sys/class/devfreq/*"):
+        if "gpu" in os.path.basename(d) or "3d00000" in d:
+            return d
+    return None
+
+
+def is_sm8550() -> bool:
+    try:
+        return b"qcom,sm8550" in open("/proc/device-tree/compatible", "rb").read()
+    except OSError:
+        return False
+
+
+def apply_gpu(profile: str) -> None:
+    d = gpu_devfreq()
+    if not d:
+        return
+    freqs = sorted(int(f) for f in rd(f"{d}/available_frequencies").split() if f.isdigit())
+    if not freqs:
+        return
+    lo, hi = GPU_RANGE[profile]
+    fmin = freqs[int(lo * (len(freqs) - 1))]
+    fmax = freqs[int(round(hi * (len(freqs) - 1)))]
+    # order matters: never set min above the current max
+    wr(f"{d}/max_freq", freqs[-1])
+    wr(f"{d}/min_freq", fmin)
+    wr(f"{d}/max_freq", fmax)
+    # 16 ms polling is tuned for the 8 Gen 3. On the 8 Gen 2 it cost about
+    # 20% of the 1% lows (measured on an RP6), so it keeps the default there.
+    if not is_sm8550():
+        wr(f"{d}/polling_interval", 16)
+
+
+def fanless() -> bool:
+    """Tablets (Lenovo Legion Y700 Gen 3 / Gen 4) have no fan: pinning the big
+    cores there only heats the chip into GPU throttling, and Turbo ran games
+    slower than Balanced."""
+    compat = rd("/sys/firmware/devicetree/base/compatible").split("\0")
+    return "lenovo,tb321fu" in compat or "lenovo,elden" in compat
+
+
+def apply_cpu(profile: str) -> None:
+    """schedutil everywhere (the stock default is `performance`, which
+    holds all eight cores — little A520s included — at max clock: heat for
+    nothing). Turbo pins only the big clusters to `performance`, except on a
+    fanless tablet, where Turbo keeps only its higher GPU floor."""
+    big = set() if fanless() else big_cpus()
+    for pol in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
+        govs = rd(f"{pol}/scaling_available_governors")
+        cpus = {int(c) for c in rd(f"{pol}/related_cpus").split() if c.isdigit()}
+        gov = "schedutil"
+        if profile == "turbo" and cpus and cpus <= big and "performance" in govs:
+            gov = "performance"
+        if gov in govs:
+            wr(f"{pol}/scaling_governor", gov)
+        if gov == "schedutil":
+            wr(f"{pol}/schedutil/rate_limit_us", 500)
+        wr(f"{pol}/scaling_max_freq", rd(f"{pol}/cpuinfo_max_freq"))
+
+
+def big_cpus() -> set[int]:
+    """CPUs not in the lowest-capacity cluster (drops the Cortex-A520s)."""
+    caps = {}
+    for c in glob.glob("/sys/devices/system/cpu/cpu[0-9]*"):
+        n = int(os.path.basename(c)[3:])
+        try:
+            caps[n] = int(rd(f"{c}/cpu_capacity", "0")) or int(rd(f"{c}/cpufreq/cpuinfo_max_freq", "0"))
+        except ValueError:
+            caps[n] = 0
+    if not caps:
+        return set()
+    low = min(caps.values())
+    big = {n for n, v in caps.items() if v > low}
+    return big or set(caps)
+
+
+# ------------------------------------------------------ per-game perf ----
+# Set per game in Zaviya Control (state "perf_games", keyed by App ID):
+# a profile of its own, CPU and GPU caps, the cores its threads may use and
+# their priority. Applied when the game starts, and at once when changed
+# while it runs; the profile's own values come back when it exits.
+GAME_PRIORITY = {"normal": 0, "high": -5, "highest": -10}
+
+
+def game_perf(st: dict) -> dict:
+    entry = (st.get("perf_games") or {}).get(str(CURRENT_APPID)) if CURRENT_APPID else None
+    return entry if isinstance(entry, dict) else {}
+
+
+def game_cores(value) -> set[int] | None:
+    """The cores a game may run on: None leaves it to the default."""
+    every = set(range(os.cpu_count() or 8))
+    if value == "all":
+        return every
+    if value == "big":
+        return big_cpus()
+    if isinstance(value, str) and value not in ("", "default"):
+        cpus = cpu_list(value) & every
+        return cpus or None
+    return None
+
+
+def cap_cpu(frac: float) -> None:
+    """Every cluster to at most frac of its top clock (never raises a cap
+    that is already lower, such as Steam's TDP limit)."""
+    for pol in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
+        freqs = sorted(int(f) for f in rd(f"{pol}/scaling_available_frequencies").split() if f.isdigit())
+        if not freqs:
+            continue
+        want = max([f for f in freqs if f <= freqs[-1] * frac] or freqs[:1])
+        cur = int(rd(f"{pol}/scaling_max_freq", str(freqs[-1])) or freqs[-1])
+        wr(f"{pol}/scaling_max_freq", min(cur, want))
+
+
+def cap_gpu(lo: float, hi: float) -> None:
+    d = gpu_devfreq()
+    freqs = sorted(int(f) for f in rd(f"{d}/available_frequencies").split() if f.isdigit()) if d else []
+    if not freqs:
+        return
+    fmin = freqs[int(lo * (len(freqs) - 1))]
+    fmax = max(fmin, freqs[int(round(hi * (len(freqs) - 1)))])
+    wr(f"{d}/max_freq", freqs[-1])
+    wr(f"{d}/min_freq", fmin)
+    wr(f"{d}/max_freq", fmax)
+
+
+# ---------------------------------------------------------- game boost ----
+class SchedAttr(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("sched_policy", ctypes.c_uint32),
+                ("sched_flags", ctypes.c_uint64), ("sched_nice", ctypes.c_int32),
+                ("sched_priority", ctypes.c_uint32), ("sched_runtime", ctypes.c_uint64),
+                ("sched_deadline", ctypes.c_uint64), ("sched_period", ctypes.c_uint64),
+                ("sched_util_min", ctypes.c_uint32), ("sched_util_max", ctypes.c_uint32)]
+
+
+SYS_SCHED_SETATTR = 274  # aarch64
+SCHED_FLAG_KEEP_ALL = 0x08 | 0x10
+SCHED_FLAG_UTIL_CLAMP_MIN = 0x20
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
+def set_uclamp_min(tid: int, value: int) -> bool:
+    attr = SchedAttr()
+    attr.size = ctypes.sizeof(SchedAttr)
+    attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN
+    attr.sched_util_min = value
+    return _libc.syscall(SYS_SCHED_SETATTR, tid, ctypes.byref(attr), 0) == 0
+
+
+# Steam App ID of the running game (from its `reaper SteamLaunch AppId=` launcher),
+# 0 when none. Written by scan_procs(); per-game fan settings key on it.
+CURRENT_APPID = 0
+GAME_FILE = "/run/konkr/game.json"
+
+
+def scan_procs() -> tuple[set[int], list[int]]:
+    """One /proc pass: (game pids, UI pids). Descendants of Steam's
+    `reaper SteamLaunch` are the game; UI_COMMS outside it are the UI.
+    comm comes from stat, and cmdline is read only for `reaper`: this runs
+    every second, and reading three files per process cost ~5 % CPU idle."""
+    global CURRENT_APPID
+    children: dict[int, list[int]] = {}
+    roots, ui, appids = [], [], []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        pid = int(p)
+        try:
+            with open(f"/proc/{p}/stat", "rb") as fh:
+                stat = fh.read()
+            r = stat.rfind(b")")
+            comm = stat[stat.find(b"(") + 1:r].decode(errors="replace")
+            ppid = int(stat[r + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(pid)
+        if comm in UI_COMMS:
+            ui.append(pid)
+        elif comm == "reaper":
+            try:
+                with open(f"/proc/{p}/cmdline", "rb") as fh:
+                    cmd = fh.read()
+            except OSError:
+                continue
+            # argv: /…/reaper SteamLaunch AppId=<id> -- <game>
+            if b"reaper\0SteamLaunch\0" in cmd:
+                roots.append(pid)
+                m = re.search(rb"\0AppId=(\d+)\0", cmd)
+                if m:
+                    appids.append(int(m.group(1)))
+    appid = appids[-1] if appids else 0
+    if appid != CURRENT_APPID:
+        CURRENT_APPID = appid
+        try:
+            os.makedirs(os.path.dirname(GAME_FILE), exist_ok=True)
+            with open(GAME_FILE + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump({"appid": appid}, fh)
+            os.replace(GAME_FILE + ".tmp", GAME_FILE)
+        except OSError:
+            pass
+    out, stack = set(), list(roots)
+    while stack:
+        pid = stack.pop()
+        for c in children.get(pid, ()):
+            if c not in out:
+                out.add(c)
+                stack.append(c)
+    return out, [u for u in ui if u not in out]
+
+
+class GameBoost:
+    def __init__(self, conf):
+        self.enabled = conf.getboolean("games", "boost")
+        self.avoid_little = conf.getboolean("games", "avoid_little_cores")
+        self.big = big_cpus()
+        self.done: dict[int, tuple] = {}  # tid → what was applied
+        self.perf: dict = {}              # the running game's own settings
+
+    def tick(self, profile: str) -> None:
+        if not self.enabled:
+            scan_procs()
+            return
+        live = set()
+        games, ui = scan_procs()
+        cores = game_cores(self.perf.get("cores"))
+        nice = GAME_PRIORITY.get(self.perf.get("priority"), 0)
+        targets = [(pid, GAME_UCLAMP[profile]) for pid in games]
+        targets += [(pid, UI_UCLAMP[profile]) for pid in ui]
+        games_set = set(games)
+        for pid, val in targets:
+            if pid in games_set:
+                io = IO_GAME
+            elif rd(f"/proc/{pid}/comm") in IO_LOW_COMMS:
+                io = IO_DOWNLOAD
+            else:
+                io = IO_UI
+            game = pid in games_set
+            mask = (cores if game and cores else self.big if self.avoid_little and self.big else None)
+            want = (val, frozenset(mask or ()), nice if game else None)
+            for t in glob.glob(f"/proc/{pid}/task/*"):
+                tid = int(os.path.basename(t))
+                live.add(tid)
+                if self.done.get(tid) == want:
+                    continue
+                set_ioprio(tid, io)
+                try:
+                    if mask:
+                        os.sched_setaffinity(tid, mask)
+                    if game:
+                        os.setpriority(os.PRIO_PROCESS, tid, nice)
+                except OSError:
+                    pass
+                set_uclamp_min(tid, val)
+                self.done[tid] = want
+        for tid in list(self.done):
+            if tid not in live:
+                del self.done[tid]
+
+
+# ------------------------------------------------------- steam ui fix ----
+WEBHELPER_SH = "/home/steamos/.local/share/Steam/steamrtarm64/steamwebhelper.sh"
+WEBHELPER_EXEC = 'exec taskset 0x7c $(pwd)/steamwebhelper "$@" &> ~/.steam/steam/logs/steamwebhelper.log'
+KONKR_CEF = (
+    "# Zaviya: draw the Steam UI through ANGLE's Vulkan backend on\n"
+    "# Turnip directly. The default (ANGLE -> GL -> zink -> Vulkan) converts every\n"
+    "# UI draw call twice on the CPU and made menus/game pages sluggish.\n"
+    'KONKR_CEF_FLAGS="--use-gl=angle --use-angle=vulkan '
+    '--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"\n'
+    "# Games get gamescope's WSI layer (ENABLE_GAMESCOPE_WSI=1: Steam's frame\n"
+    "# limiter lives in it); the UI must not: with it, ANGLE-Vulkan's overlay\n"
+    "# windows (Quick Access, the Steam menu) came up empty.\n"
+    'DISABLE_GAMESCOPE_WSI=1 exec taskset 0x7c $(pwd)/steamwebhelper "$@" $KONKR_CEF_FLAGS &> ~/.steam/steam/logs/steamwebhelper.log'
+)
+# The exec line konkrd wrote before the WSI rule above, upgraded in place.
+KONKR_CEF_OLD_EXEC = 'exec taskset 0x7c $(pwd)/steamwebhelper "$@" $KONKR_CEF_FLAGS &> ~/.steam/steam/logs/steamwebhelper.log'
+
+
+# The Adreno 740 GMU can wedge when a GPU interrupt wakes one of the little
+# cores out of power collapse. The kernel boots with
+# the stock irqaffinity (little cores), so only the GPU/GMU interrupts move
+# to the big cores, after boot. SM8550 only; the Pocket FIT's A750 is fine.
+GPU_IRQ_NAMES = ("gpu", "gmu", "hfi", "adreno", "kgsl")
+
+
+def cpu_list(text: str) -> set[int]:
+    out: set[int] = set()
+    for part in text.split(","):
+        a, _, b = part.strip().partition("-")
+        if a.isdigit():
+            out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+def pin_gpu_irqs() -> None:
+    try:
+        if b"qcom,sm8550" not in open("/proc/device-tree/compatible", "rb").read():
+            return
+    except OSError:
+        return
+    big = big_cpus()
+    if not big:
+        return
+    want = ",".join(str(c) for c in sorted(big))
+    try:
+        lines = open("/proc/interrupts", encoding="utf-8").read().splitlines()
+    except OSError:
+        return
+    for line in lines[1:]:
+        irq, _, rest = line.partition(":")
+        irq = irq.strip()
+        if not irq.isdigit() or not any(n in rest.lower() for n in GPU_IRQ_NAMES):
+            continue
+        path = f"/proc/irq/{irq}/smp_affinity_list"
+        cur = rd(path)
+        if cur and cpu_list(cur) != big and wr(path, want):
+            log(f"gpu irq {irq} -> cpus {want}")
+
+
+def ensure_webhelper_vulkan() -> None:
+    """Re-apply the ANGLE-Vulkan flags if a Steam client update rewrote the
+    launcher (Steam restarts the UI on its own after updates)."""
+    s = rd(WEBHELPER_SH)
+    if not s or "DISABLE_GAMESCOPE_WSI=1 exec" in s:
+        return
+    if "KONKR_CEF_FLAGS" in s and KONKR_CEF_OLD_EXEC in s:
+        new = s.replace(KONKR_CEF_OLD_EXEC, "DISABLE_GAMESCOPE_WSI=1 " + KONKR_CEF_OLD_EXEC)
+    elif WEBHELPER_EXEC in s and "KONKR_CEF_FLAGS" not in s:
+        new = s.replace(WEBHELPER_EXEC, KONKR_CEF)
+    else:
+        return
+    try:
+        tmp = WEBHELPER_SH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(new + ("" if new.endswith("\n") else "\n"))
+        st = os.stat(WEBHELPER_SH)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, st.st_mode)
+        os.replace(tmp, WEBHELPER_SH)
+        log("steamwebhelper.sh: re-applied ANGLE-Vulkan UI flags")
+    except OSError as exc:
+        log(f"steamwebhelper.sh: {exc}")
+
+
+# ----------------------------------------------------------------- leds ----
+def led(pattern: str) -> str | None:
+    for d in glob.glob(f"/sys/class/leds/*{pattern}*"):
+        if os.path.exists(f"{d}/multi_intensity"):
+            return d
+    return None
+
+
+def led_rgb(d: str | None, rgb, brightness: int = 255) -> None:
+    if not d:
+        return
+    # multi_intensity follows the LED's own channel order (multi_index). The
+    # KONKR LEDs list red green blue, the AYN stick zones blue green red, so
+    # writing r g b as is turned red blue and yellow cyan on the Thor and RP6.
+    order = rd(f"{d}/multi_index").split()
+    names = {"red": 0, "green": 1, "blue": 2}
+    if sorted(order) == ["blue", "green", "red"]:
+        rgb = [rgb[names[c]] for c in order]
+    wr(f"{d}/multi_intensity", " ".join(str(c) for c in rgb))
+    wr(f"{d}/brightness", brightness)
+
+
+def stick_leds() -> list[str]:
+    """The stick lights as multicolor LEDs: one for both sticks (KONKR
+    konkr:rgb:joysticks), one per side (AYN Odin 2: left-/right-joystick) or
+    one per zone (Thor, Odin 2 Portal, RP6: rgb:l1-l4 and rgb:r1-r4)."""
+    one = led("joysticks")
+    if one:
+        return [one]
+    out = []
+    for d in sorted(glob.glob("/sys/class/leds/*")):
+        n = os.path.basename(d)
+        zone = n.startswith("rgb:") and n[4:5] in ("l", "r") and n[5:].isdigit()
+        if (zone or n in ("left-joystick", "right-joystick")) and os.path.exists(f"{d}/multi_intensity"):
+            out.append(d)
+    return out
+
+
+def battery() -> tuple[int, str]:
+    for b in glob.glob("/sys/class/power_supply/*"):
+        if rd(f"{b}/type") == "Battery":
+            try:
+                return int(rd(f"{b}/capacity", "0")), rd(f"{b}/status")
+            except ValueError:
+                pass
+    return -1, ""
+
+
+class Leds:
+    def __init__(self):
+        self.power = led("power-led")
+        self.sticks = stick_leds()
+        self.flash_until = 0.0
+        self.pulse = False
+
+    def flash(self, rgb) -> None:
+        led_rgb(self.power, rgb, 255)
+        self.flash_until = time.monotonic() + 2.0
+
+    def tick(self, enabled: bool = True) -> None:
+        if not self.power or time.monotonic() < self.flash_until:
+            return
+        if not enabled or os.path.exists(STANDBY_FLAG):
+            wr(f"{self.power}/brightness", 0)
+            return
+        cap, status = battery()
+        if status == "Charging":
+            led_rgb(self.power, (255, 120, 0), 40)
+        elif status == "Full" or (status == "Not charging" and cap >= 99):
+            led_rgb(self.power, (0, 255, 0), 30)
+        elif 0 <= cap < 15:
+            self.pulse = not self.pulse
+            led_rgb(self.power, (255, 0, 0), 60 if self.pulse else 0)
+        else:
+            wr(f"{self.power}/brightness", 0)
+
+    @staticmethod
+    def _blend(stops: list[tuple[float, tuple[int, int, int]]], x: float) -> tuple[int, int, int]:
+        """Colour at x along stops [(position, rgb), ...]."""
+        if x <= stops[0][0]:
+            return stops[0][1]
+        for (p0, c0), (p1, c1) in zip(stops, stops[1:]):
+            if x <= p1:
+                t = (x - p0) / (p1 - p0)
+                return tuple(round(a + (b - a) * t) for a, b in zip(c0, c1))
+        return stops[-1][1]
+
+    def live_color(self, mode: str) -> tuple[int, int, int] | None:
+        """Colours that follow the device: battery charge (red when low,
+        green when full) or chip temperature (blue cool, red hot)."""
+        if mode == "battery":
+            pct, _ = battery()
+            if pct < 0:
+                return None
+            return self._blend([(10, (255, 20, 0)), (40, (255, 150, 0)), (80, (40, 255, 60))], pct)
+        if mode == "heat":
+            try:
+                t = soc_temp_c()
+            except RuntimeError:
+                return None
+            return self._blend([(40, (0, 120, 255)), (60, (255, 170, 0)), (80, (255, 20, 0))], t)
+        return None
+
+    def apply_sticks(self, st: dict) -> None:
+        cfg = st["rgb"]
+        mode = cfg.get("mode", "static")
+        color = cfg.get("color", "ff3c00")
+        if not isinstance(color, str) or len(color) != 6 or any(c not in "0123456789abcdefABCDEF" for c in color):
+            color = "ff3c00"
+        rgb = tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+        live = self.live_color(mode)
+        if live is not None:
+            rgb = live
+        self.shown_rgb = (mode, rgb)
+        for d in self.sticks:
+            if mode == "off":
+                wr(f"{d}/brightness", 0)
+                continue
+            eff = f"{d}/effect"
+            if mode == "breath" and os.path.exists(eff):
+                wr(eff, "breath {} {} {}".format(*rgb))
+                continue
+            if os.path.exists(eff):
+                wr(eff, "static")
+            led_rgb(d, rgb, int(cfg.get("brightness", 160)))
+
+
+RGB_PRESETS = [("static", "ff3c00"), ("static", "00b4ff"), ("static", "a000ff"),
+               ("static", "ffffff"), ("breath", "ff0040"), ("off", "000000")]
+STANDBY_FLAG = "/run/konkr-standby"
+
+
+# -------------------------------------------------------------- hotkeys ----
+def hotkey_devices() -> list[str]:
+    """InputPlumber keyboard (F13/F14 from the MCU buttons) + the PMIC power
+    key. The Frame's steamos-powerbuttond is Requisite=steamvr.service (VR
+    only), so nothing forwards the power button to Steam in Game Mode."""
+    out = []
+    for ev in glob.glob("/sys/class/input/event*"):
+        name = rd(f"{ev}/device/name")
+        if ("InputPlumber" in name and "Keyboard" in name) or name == "pmic_pwrkey":
+            out.append(f"/dev/input/{os.path.basename(ev)}")
+    return out
+
+
+KEY_POWER = 116
+LONG_PRESS_S = 1.0
+# AYN Thor's AYN key: a short press shows or hides the bottom screen's
+# dashboard over whatever is there, holding it this long goes to its home.
+AYN_HOLD_S = 0.5
+# Presses right after a wake are ignored, like powerbuttond on the Deck
+# ("still actively resuming"): the wake press was followed by a second one
+# that put the device straight back to sleep (journal, 2026-09-26). Applies
+# to konkr-standby and to kernel s2idle (the REDMAGIC 6 re-suspended 2 s
+# after every power key wake, 2026-09-30).
+WAKE_GRACE_S = 2.5
+
+
+def steam_url(url: str) -> None:
+    """Ask the running Steam client (user steamos) to handle a steam:// URL."""
+    import pwd
+    import subprocess
+    try:
+        uid = pwd.getpwnam("steamos").pw_uid
+    except KeyError:
+        return
+    env = {"HOME": "/home/steamos", "USER": "steamos", "DISPLAY": ":0",
+           "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+           "PATH": "/usr/bin:/bin"}
+    subprocess.Popen(["runuser", "-u", "steamos", "--", "/usr/bin/steam", "-ifrunning", url],
+                     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def desktop_running() -> bool:
+    import subprocess
+    return subprocess.run(["pgrep", "-x", "plasmashell"],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
+def power_press(long: bool) -> None:
+    """Steam Deck behaviour. Game Mode: Steam's own short (sleep) / long
+    (power menu) press handling. Desktop Mode: sleep, or Plasma's shut down
+    / restart / log out prompt."""
+    import pwd
+    import subprocess
+    if not desktop_running():
+        steam_url("steam://longpowerpress" if long else "steam://shortpowerpress")
+        return
+    if not long:
+        subprocess.Popen(["systemctl", "suspend"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    try:
+        uid = pwd.getpwnam("steamos").pw_uid
+    except KeyError:
+        return
+    env = {"HOME": "/home/steamos", "USER": "steamos", "PATH": "/usr/bin:/bin",
+           "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus"}
+    subprocess.Popen(["runuser", "-u", "steamos", "--", "qdbus6", "org.kde.LogoutPrompt",
+                      "/LogoutPrompt", "org.kde.LogoutPrompt.promptShutDown"],
+                     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+PROFILE_LABEL = {"silent": "Silent", "balanced": "Balanced", "turbo": "Turbo"}
+
+
+def notify_desktop(title: str, body: str) -> None:
+    """Desktop Mode popup for button presses. Game Mode gets a Steam toast
+    from the KONKR Control plugin instead, so only notify while Plasma runs."""
+    import pwd
+    import subprocess
+    if subprocess.run(["pgrep", "-x", "plasmashell"], stdout=subprocess.DEVNULL).returncode != 0:
+        return
+    try:
+        uid = pwd.getpwnam("steamos").pw_uid
+    except KeyError:
+        return
+    env = {"HOME": "/home/steamos", "USER": "steamos", "PATH": "/usr/bin:/bin",
+           "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus"}
+    subprocess.Popen(["runuser", "-u", "steamos", "--", "notify-send", "-a", "KONKR",
+                      "-i", "preferences-system-power", "-t", "2000",
+                      "-h", "string:x-canonical-private-synchronous:konkr-mode", title, body],
+                     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ----------------------------------------------------------- touch boost ----
+# Android-style input boost. At idle schedutil parks the cores near their
+# floor, and the first frames after a touch (a tab switch, a scroll) stalled
+# while the clocks ramped: on the Steam home screen 5 frames over 34 ms per
+# 5 s of scrolling and a 234 ms freeze on a tab switch, vs 0-1 and 117-167 ms
+# with the floor raised (measured 2026-09-26; the GPU floor made no
+# difference). konkrd owns scaling_min_freq nowhere else.
+TOUCH_BOOST_HZ = {"big": 1800000, "little": 1500000}
+TOUCH_BOOST_HOLD_S = 1.2
+TOUCH_SAMPLE_S = 0.3        # look at the touchscreen at most ~3x a second
+
+
+# ------------------------------------------------------------ controller ----
+# The pad boots in the fake Xbox 360 mode (045e:028e), where the two back
+# buttons send nothing. The AYANEO default mode (4001:0428) reports them and
+# InputPlumber maps them to the Deck's back paddles. konkr_sysbtn switches
+# the MCU; the pad re-enumerates about a second later.
+XBOX_PAD = ("045e", "028e")
+
+
+def gamepad_mode_attr() -> str | None:
+    for a in glob.glob("/sys/bus/serial/devices/*/gamepad_mode"):
+        return a
+    return None
+
+
+# The two front MCU buttons (Custom Function above ABXY, K below the right
+# stick) run a konkrd action by default (F13/F14). Set to "game" in Handheld
+# Control and the button becomes a controller button Steam can bind per game
+# instead: the Pocket FIT has no trackpads, so the Deck pad's trackpad clicks
+# are free for it. InputPlumber can't switch that at runtime, so the map is
+# rewritten and InputPlumber restarted, only when it actually changes.
+SYSBTN_MAP = "/etc/inputplumber/capability_maps.d/konkr_pocketfit_sysbtn.yaml"
+SYSBTN_GAME = {"F13": "RightTouchpadPress", "F14": "LeftTouchpadPress"}
+SYSBTN_CODE = {"F13": "BTN_TRIGGER_HAPPY1", "F14": "BTN_TRIGGER_HAPPY5"}
+
+
+def ensure_sysbtn_map(st: dict) -> None:
+    if "KONKR Pocket FIT" not in rd("/sys/firmware/devicetree/base/model"):
+        return
+    try:
+        with open(SYSBTN_MAP, encoding="utf-8") as fh:
+            text = fh.read()  # raw: rd() strips the final newline
+    except OSError:
+        return
+    if not text:
+        return
+    out, changed = [], False
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        for key, code in SYSBTN_CODE.items():
+            if key == "F14" and remap_choice(st, "perf") != "default":
+                continue    # the Performance button was given another job
+            if f"event_code: {code}," in line and i + 2 < len(lines) and "target_event:" in lines[i + 1]:
+                want = (f"      gamepad: {{button: {SYSBTN_GAME[key]}}}"
+                        if st.get("buttons", {}).get(key) == "game" else f"      keyboard: Key{key}")
+                out.append(lines[i + 1])
+                if lines[i + 2] != want:
+                    changed = True
+                out.append(want)
+                i += 2
+        i += 1
+    if not changed:
+        return
+    try:
+        tmp = SYSBTN_MAP + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out))
+        os.replace(tmp, SYSBTN_MAP)
+    except OSError as exc:
+        log(f"sysbtn map: {exc}")
+        return
+    restart_inputplumber()
+    log("front buttons: " + ", ".join(f"{k}={st.get('buttons', {}).get(k, '?')}" for k in SYSBTN_CODE))
+
+
+# The two system buttons can be given another job in Handheld Control:
+#   steam  the Steam/home button (BTN_MODE on the USB pad in both pad modes,
+#          Guide by default: it opens the left menu in Game Mode)
+#   perf   the front-top-right Performance button (BTN_TRIGGER_HAPPY5 from the
+#          MCU link, F14 by default: it cycles the performance profile)
+# Only the target_event line of those entries is rewritten, and the allowlist
+# below is the only thing that can end up in the root-owned files. "default"
+# keeps the shipped line: for steam that is Guide, and the perf entry stays
+# with ensure_sysbtn_map, which owns its keyboard/"game" choice.
+REMAP_TARGET = {"start": "Start", "select": "Select", "steam": "Guide", "quickaccess": "QuickAccess"}
+REMAP_DEFAULT = {"steam": "Guide", "perf": None}
+REMAP_MAPS = {
+    "/etc/inputplumber/capability_maps.d/konkr_pocketfit_deck.yaml": {"steam": "BTN_MODE"},
+    "/etc/inputplumber/capability_maps.d/konkr_pocketfit_dinput.yaml": {"steam": "BTN_MODE"},
+    SYSBTN_MAP: {"perf": "BTN_TRIGGER_HAPPY5"},
+}
+REMAP_TARGET_LINE = re.compile(
+    r"^      (gamepad: \{button: [A-Za-z0-9]+\}|keyboard: Key[A-Za-z0-9]+)$")
+
+
+def remap_choice(st: dict, which: str) -> str:
+    """The saved choice for "steam" or "perf": a REMAP_TARGET key or "default"."""
+    raw = st.get("remap")
+    c = raw.get(which) if isinstance(raw, dict) else None
+    return c if c in REMAP_TARGET else "default"
+
+
+def remap_text(text: str, codes: dict, choice: dict) -> str | None:
+    """text with the entries found by their source event_code in `codes`
+    (name -> code) pointed at the chosen buttons. choice maps the name to
+    "default" or a REMAP_TARGET key; anything else raises ValueError. None if
+    an entry is missing, repeated or not shaped as shipped: the caller leaves
+    the file alone."""
+    want: dict[str, str | None] = {}
+    for name in codes:
+        c = choice.get(name, "default")
+        if not isinstance(c, str) or (c != "default" and c not in REMAP_TARGET):
+            raise ValueError(f"bad button choice for {name}: {c!r}")
+        want[name] = REMAP_DEFAULT[name] if c == "default" else REMAP_TARGET[c]
+    lines = text.split("\n")
+    hits: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        for name, code in codes.items():
+            if f"event_code: {code}," in line:
+                if name in hits:
+                    return None
+                hits[name] = i
+    if set(hits) != set(codes):
+        return None
+    for i in hits.values():
+        if i + 2 >= len(lines) or lines[i + 1].strip() != "target_event:" \
+                or not REMAP_TARGET_LINE.match(lines[i + 2]):
+            return None
+    for name, i in hits.items():
+        if want[name] is not None:
+            lines[i + 2] = f"      gamepad: {{button: {want[name]}}}"
+    return "\n".join(lines)
+
+
+def restart_inputplumber() -> None:
+    """Queue an InputPlumber restart without waiting for it: the main loop
+    must not stall on a service that takes seconds to stop and start."""
+    try:
+        subprocess.Popen(["systemctl", "--no-block", "try-restart", "inputplumber.service"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as exc:
+        log(f"inputplumber restart: {exc}")
+
+
+def ensure_button_remap(st: dict) -> None:
+    """Apply the saved Steam/Performance button choice to the installed maps
+    (run at start and on every reload, so an update that replaces the files
+    is corrected). Queues an InputPlumber restart only if a file changed."""
+    if rd("/sys/firmware/devicetree/base/model").strip("\0 \n") != "KONKR Pocket FIT":
+        return
+    choice = {k: remap_choice(st, k) for k in REMAP_DEFAULT}
+    changed = []
+    for path, codes in REMAP_MAPS.items():
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            new = remap_text(text, codes, choice)
+        except (OSError, UnicodeDecodeError) as exc:
+            log(f"button remap: {path}: {exc}")
+            continue
+        if new is None:
+            log(f"button remap: {path} not as expected, left alone")
+            continue
+        if new == text:
+            continue
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(new)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except OSError as exc:
+            log(f"button remap: {path}: {exc}")
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            continue
+        changed.append(path)
+    if changed:
+        restart_inputplumber()
+        log(f"system buttons: steam={choice['steam']}, perf={choice['perf']}")
+
+
+def ensure_gamepad_mode(conf: configparser.ConfigParser) -> None:
+    want = conf.get("controller", "mode", fallback="default")
+    if want not in ("default", "xbox"):
+        return
+    if "KONKR Pocket FIT" not in rd("/sys/firmware/devicetree/base/model"):
+        return
+    attr = gamepad_mode_attr()
+    if not attr:
+        return
+    in_xbox = any((rd(f"{d}/idVendor"), rd(f"{d}/idProduct")) == XBOX_PAD
+                  for d in glob.glob("/sys/bus/usb/devices/*"))
+    if (want == "default") == in_xbox and wr(attr, want):
+        log(f"controller switched to {want} mode")
+
+
+def touchscreens() -> list[str]:
+    """Direct-touch devices with multitouch positions (the panel)."""
+    out = []
+    for ev in glob.glob("/sys/class/input/event*"):
+        try:
+            props = int(rd(f"{ev}/device/properties", "0").split()[-1], 16)
+            absbits = int(rd(f"{ev}/device/capabilities/abs", "0").split()[-1], 16)
+        except ValueError:
+            continue
+        if props & 0x2 and absbits & (1 << 0x35):
+            out.append(f"/dev/input/{os.path.basename(ev)}")
+    return out
+
+
+class TouchBoost:
+    def __init__(self):
+        self.fds: dict[int, str] = {}
+        self.last_scan = 0.0
+        self.last_touch = 0.0
+        self.active = False
+        big = big_cpus()
+        self.floors: dict[str, int] = {}
+        for pol in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
+            cpus = {int(c) for c in rd(f"{pol}/related_cpus").split() if c.isdigit()}
+            want = TOUCH_BOOST_HZ["big" if cpus and cpus <= big else "little"]
+            freqs = sorted(int(f) for f in rd(f"{pol}/scaling_available_frequencies").split() if f.isdigit())
+            pick = next((f for f in freqs if f >= want), freqs[-1] if freqs else 0)
+            if pick:
+                self.floors[pol] = pick
+
+    def rescan(self) -> None:
+        if time.monotonic() - self.last_scan < 5:
+            return
+        self.last_scan = time.monotonic()
+        have = set(self.fds.values())
+        for path in touchscreens():
+            if path not in have:
+                try:
+                    self.fds[os.open(path, os.O_RDONLY | os.O_NONBLOCK)] = path
+                    log(f"touch boost: watching {path}")
+                except OSError:
+                    pass
+
+    def watch_fds(self) -> list[int]:
+        """fds to select on: none right after a touch (the boost is on and
+        the panel reports at ~280 Hz, which must not wake konkrd each time)."""
+        self.rescan()
+        if time.monotonic() - self.last_touch < TOUCH_SAMPLE_S:
+            return []
+        return list(self.fds)
+
+    def drain(self, fd: int) -> None:
+        try:
+            while os.read(fd, INPUT_EVENT.size * 256):
+                pass
+        except BlockingIOError:
+            pass
+        except OSError as e:
+            if e.errno in (errno.ENODEV, errno.EBADF):
+                os.close(fd)
+                self.fds.pop(fd, None)
+            return
+        self.last_touch = time.monotonic()
+
+    def tick(self, standby: bool) -> None:
+        want = not standby and time.monotonic() - self.last_touch < TOUCH_BOOST_HOLD_S
+        if want == self.active:
+            return
+        self.active = want
+        for pol, floor in self.floors.items():
+            wr(f"{pol}/scaling_min_freq", floor if want else rd(f"{pol}/cpuinfo_min_freq"))
+
+
+class Hotkeys:
+    def __init__(self):
+        self.fds: dict[int, str] = {}
+        self.last_scan = 0.0
+
+    def rescan(self) -> None:
+        if time.monotonic() - self.last_scan < 5:
+            return
+        self.last_scan = time.monotonic()
+        have = set(self.fds.values())
+        for path in hotkey_devices():
+            if path in have:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                self.fds[fd] = path
+                log(f"hotkeys: listening on {path}")
+            except OSError:
+                pass
+
+    def poll(self, timeout: float, touch: "TouchBoost | None" = None) -> list[int]:
+        self.rescan()
+        tfds = touch.watch_fds() if touch else []
+        if not self.fds and not tfds:
+            time.sleep(timeout)
+            return []
+        r, _, _ = select.select(list(self.fds) + tfds, [], [], timeout)
+        keys = []
+        for fd in r:
+            if fd in tfds:
+                touch.drain(fd)
+                continue
+            try:
+                data = os.read(fd, INPUT_EVENT.size * 64)
+            except OSError as e:
+                if e.errno in (errno.ENODEV, errno.EBADF):
+                    os.close(fd)
+                    self.fds.pop(fd, None)
+                continue
+            for off in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
+                _s, _u, etype, code, value = INPUT_EVENT.unpack_from(data, off)
+                if etype == EV_KEY and value in (0, 1):
+                    keys.append((code, value))
+        return keys
+
+
+# -------------------------------------------------------------- requests ----
+# The bottom-screen dashboard (runs as the user) asks for the same actions the
+# extra buttons trigger. Only these names are accepted; nothing else.
+REQUEST_SOCK = "/run/konkrd/request"
+REQUEST_ACTIONS = {"profile-next", "profile-silent", "profile-balanced",
+                   "profile-turbo", "fan-boost", "rgb-next", "sticks-toggle",
+                   "fan-auto", "fan-boost-on"}
+# Also fan-fixed:<0-100> (a fixed fan speed, the hot-override still applies).
+
+
+def open_request_socket():
+    import socket
+    try:
+        os.makedirs(os.path.dirname(REQUEST_SOCK), exist_ok=True)
+        if os.path.exists(REQUEST_SOCK):
+            os.unlink(REQUEST_SOCK)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(REQUEST_SOCK)
+        sock.setblocking(False)
+        os.chown(REQUEST_SOCK, 0, 1000)      # the steamos user's group
+        os.chmod(REQUEST_SOCK, 0o660)
+        return sock
+    except OSError as exc:
+        log(f"request socket: {exc}")
+        return None
+
+
+# ----------------------------------------------------------------- main ----
+# ------------------------------------------------------------ menu clicks ---
+DECK_HID = "HID_ID=0003:000028DE:000012F0"      # InputPlumber's virtual Deck pad
+RUMBLE_HID = "HID_ID=0003:00004001:00000428"    # the AYANEO DirectInput motors
+CLICK_S = 0.025                                  # felt crisp at full level (Pocket FIT)
+
+
+def find_hidraw(hid_id: str) -> str | None:
+    for d in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        if hid_id in rd(f"{d}/device/uevent"):
+            return "/dev/" + os.path.basename(d)
+    return None
+
+
+class MenuClicks(threading.Thread):
+    """A short tick from the motors while moving through Steam's menus.
+
+    Steam plays haptics only on trackpads, which these handhelds don't have,
+    so menus only beep. This reads the controller Steam sees (InputPlumber's
+    virtual Deck pad; every hidraw reader gets every report, Steam loses
+    nothing) and ticks on a new D-pad or bumper press, or when the left
+    stick swings into a new direction. Never while a game runs or in
+    standby: that's the game's rumble."""
+
+    STICK_ON, STICK_OFF = 20000, 9000            # of 32767, with hysteresis
+
+    def __init__(self, daemon: "Daemon"):
+        super().__init__(name="menu-clicks", daemon=True)
+        self.daemon_ref = daemon
+        self.motor = -1
+        self.last_click = 0.0
+
+    def wanted(self) -> bool:
+        return (self.daemon_ref.st.get("menu_clicks", True) and not CURRENT_APPID
+                and not os.path.exists(STANDBY_FLAG))
+
+    def click(self) -> None:
+        now = time.monotonic()
+        if now - self.last_click < 0.06:
+            return
+        self.last_click = now
+        if self.motor < 0:
+            path = find_hidraw(RUMBLE_HID)
+            if not path:
+                return
+            try:
+                self.motor = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+            except OSError:
+                return
+        try:
+            os.write(self.motor, bytes([0, 0, 0, 0, 0xFF, 0xFF, 0, 0]))
+            time.sleep(CLICK_S)
+            os.write(self.motor, bytes(8))
+        except OSError:
+            os.close(self.motor)
+            self.motor = -1
+
+    def watch(self, path: str) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            prev_buttons, stick_dir = 0, None
+            while True:
+                r, _, _ = select.select([fd], [], [], 5.0)
+                if not r:
+                    continue
+                rep = os.read(fd, 64)
+                if len(rep) < 52 or rep[2] != 0x09:
+                    continue
+                # byte 8: L1 0x08, R1 0x04; byte 9: D-pad down/left/right/up
+                buttons = ((rep[8] & 0x0C) << 4) | (rep[9] & 0x0F)
+                x, y = struct.unpack_from("<hh", rep, 48)
+                mag = max(abs(x), abs(y))
+                if mag > self.STICK_ON:
+                    d = ("x+" if x > 0 else "x-") if abs(x) >= abs(y) else ("y+" if y > 0 else "y-")
+                elif mag < self.STICK_OFF:
+                    d = None
+                else:
+                    d = stick_dir
+                pressed = buttons & ~prev_buttons
+                swung = d is not None and d != stick_dir
+                prev_buttons, stick_dir = buttons, d
+                if (pressed or swung) and self.wanted():
+                    self.click()
+        finally:
+            os.close(fd)
+
+    def run(self) -> None:
+        while True:
+            path = find_hidraw(DECK_HID)
+            if path:
+                try:
+                    self.watch(path)
+                except OSError:
+                    pass                     # pad went away (InputPlumber restart)
+            time.sleep(3.0)
+
+
+class Daemon:
+    def __init__(self):
+        self.conf = load_conf()
+        self.st = load_state()
+        self.fan = Fan(self.conf)
+        self.games = GameBoost(self.conf)
+        self.perf_key = "{}"
+        self.leds = Leds()
+        self.keys = Hotkeys()
+        self.touch = TouchBoost()
+        self.clicks = MenuClicks(self)
+        self.clicks.start()
+        self.reload = False
+        self.requests = open_request_socket()
+        signal.signal(signal.SIGHUP, lambda *_: setattr(self, "reload", True))
+        signal.signal(signal.SIGTERM, self.stop)
+        self.apply_profile(flash=False)
+        self.leds.apply_sticks(self.st)
+        ensure_gamepad_mode(self.conf)
+        ensure_sysbtn_map(self.st)
+        ensure_button_remap(self.st)
+
+    def stop(self, *_):
+        # On shutdown the device is off a few seconds later: the failsafe only
+        # ran the fan at full for that long (an RP6 tester heard it on every
+        # power off). Keep it for restarts and crashes.
+        if shutting_down():
+            log("stopped (shutdown, fan left as is)")
+            sys.exit(0)
+        self.fan.failsafe_now()
+        log("stopped (fan at failsafe)")
+        sys.exit(0)
+
+    def profile_now(self) -> str:
+        """The profile in force: the running game's own, else the chosen one."""
+        p = game_perf(self.st).get("profile")
+        return p if p in PROFILES else self.st["profile"]
+
+    def apply_profile(self, flash: bool = True) -> None:
+        g = game_perf(self.st)
+        p = self.profile_now()
+        apply_cpu(p)
+        apply_gpu(p)
+        if power_limits:
+            power_limits.apply(self.st)
+        # the game's caps go on top, after Steam's TDP limit (which resets the
+        # CPU ceiling), and a manual GPU clock from Steam still wins
+        if g.get("cpu_max"):
+            cap_cpu(max(30, min(100, int(g["cpu_max"]))) / 100)
+        if ("gpu_min" in g or "gpu_max" in g) and not self.st.get("gpu_manual_mhz"):
+            lo, hi = GPU_RANGE[p]
+            cap_gpu(max(0, min(100, int(g.get("gpu_min", lo * 100)))) / 100,
+                    max(0, min(100, int(g.get("gpu_max", hi * 100)))) / 100)
+        self.games.perf = g
+        self.games.done.clear()
+        self.perf_key = json.dumps(g, sort_keys=True)
+        if flash:
+            self.leds.flash(PROFILE_RGB[p])
+        log(f"profile {p}" + (f" (game {CURRENT_APPID}: {self.perf_key})" if g else ""))
+
+    def set_rgb(self, req: str) -> None:
+        """rgb-set:<static|breath|off>:<rrggbb>:<brightness 0-255> from the
+        bottom-screen dashboard's colour picker."""
+        parts = req.split(":")
+        if len(parts) != 4 or parts[1] not in ("static", "breath", "off", "battery", "heat"):
+            return
+        color = parts[2].lower()
+        if len(color) != 6 or any(c not in "0123456789abcdef" for c in color):
+            return
+        try:
+            bri = max(0, min(255, int(parts[3])))
+        except ValueError:
+            return
+        self.st["rgb"].update(mode=parts[1], color=color, brightness=bri)
+        save_state(self.st)
+        self.leds.apply_sticks(self.st)
+
+    def action(self, name: str) -> None:
+        if name == "profile-next":
+            i = PROFILES.index(self.st["profile"])
+            self.st["profile"] = PROFILES[(i + 1) % len(PROFILES)]
+            save_state(self.st)
+            self.apply_profile()
+            notify_desktop(PROFILE_LABEL[self.st["profile"]], "Performance profile")
+        elif name in ("profile-silent", "profile-balanced", "profile-turbo"):
+            self.st["profile"] = name.split("-", 1)[1]
+            save_state(self.st)
+            self.apply_profile()
+            notify_desktop(PROFILE_LABEL[self.st["profile"]], "Performance profile")
+        elif name in ("bottom-home", "bottom-dash"):
+            # The bottom screen watches these files' mtimes: .home = its home
+            # screen, .dash = show/hide the dashboard over the current app.
+            try:
+                import pwd
+                uid = pwd.getpwnam("steamos").pw_uid
+                path = f"/run/user/{uid}/bottom-screen.{name.split('-')[1]}"
+                if os.path.isdir(os.path.dirname(path)):
+                    with open(path, "a"):
+                        pass
+                    os.utime(path, None)
+                    os.chown(path, uid, uid)
+            except (KeyError, OSError) as e:
+                log(f"{name}: {e}")
+        elif name == "fan-boost":
+            self.st["fan"]["boost"] = not self.st["fan"].get("boost")
+            save_state(self.st)
+            self.leds.flash((255, 255, 255) if self.st["fan"]["boost"] else (60, 60, 60))
+            log(f"fan boost {'on' if self.st['fan']['boost'] else 'off'}")
+            notify_desktop("Fan boost " + ("on" if self.st["fan"]["boost"] else "off"), "")
+        elif name in ("fan-auto", "fan-boost-on"):
+            self.st["fan"].update(mode="auto", boost=name == "fan-boost-on")
+            save_state(self.st)
+            log(f"fan {name[4:]}")
+        elif name.startswith("fan-fixed:"):
+            try:
+                pct = max(0, min(100, int(name.split(":", 1)[1])))
+            except ValueError:
+                return
+            self.st["fan"].update(mode="fixed", fixed=pct, boost=False)
+            save_state(self.st)
+            log(f"fan fixed {pct}%")
+        elif name == "sticks-toggle":
+            rgb = self.st["rgb"]
+            if rgb.get("mode") == "off":
+                rgb["mode"] = rgb.get("last_mode", "static")
+                rgb["color"] = rgb.get("last_color", "ff3c00")
+            else:
+                rgb["last_mode"], rgb["last_color"] = rgb.get("mode"), rgb.get("color")
+                rgb["mode"] = "off"
+            save_state(self.st)
+            self.leds.apply_sticks(self.st)
+        elif name == "rgb-next":
+            cur = (self.st["rgb"].get("mode"), self.st["rgb"].get("color"))
+            i = RGB_PRESETS.index(cur) + 1 if cur in RGB_PRESETS else 0
+            mode, color = RGB_PRESETS[i % len(RGB_PRESETS)]
+            self.st["rgb"].update(mode=mode, color=color)
+            save_state(self.st)
+            self.leds.apply_sticks(self.st)
+            if not self.leds.sticks:
+                rgb = tuple(int(color[j:j + 2], 16) for j in (0, 2, 4))
+                self.leds.flash(rgb)
+
+    def run(self) -> None:
+        keymap = {KEY_F13: "F13", KEY_F14: "F14", KEY_F15: "F15", KEY_F24: "F24"}
+        next_slow = 0.0
+        next_ui_check = 0.0
+        next_live = 0.0
+        power_down_at = None
+        power_long_sent = False
+        ayn_down_at = None
+        ayn_long_sent = False
+        last_standby = 0.0
+        # CLOCK_BOOTTIME runs through a kernel suspend, CLOCK_MONOTONIC does
+        # not: a jump in their difference means we just came back from s2idle,
+        # and the power key press that woke the device is still queued.
+        sleep_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+        while True:
+            timeout = 0.1 if power_down_at is not None or ayn_down_at is not None else 0.25 if self.touch.active else 0.5
+            if os.path.exists(STANDBY_FLAG):
+                last_standby = time.monotonic()
+                timeout = 2.0        # Edge: keys still end the wait at once
+            keys = self.keys.poll(timeout, self.touch)
+            offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+            if offset - sleep_offset > 0.5:
+                last_standby = time.monotonic()      # resumed from s2idle
+            sleep_offset = offset
+            self.touch.tick(os.path.exists(STANDBY_FLAG))
+            for code, value in keys:
+                if os.path.exists(STANDBY_FLAG):
+                    last_standby = time.monotonic()
+                    continue                 # konkr-standby owns the buttons
+                if code == KEY_POWER:
+                    if time.monotonic() - last_standby < WAKE_GRACE_S:
+                        power_down_at = None     # still waking up
+                        continue
+                    if value == 1:
+                        power_down_at, power_long_sent = time.monotonic(), False
+                    elif power_down_at is not None:
+                        if not power_long_sent:
+                            power_press(long=False)
+                        power_down_at = None
+                    continue
+                name = keymap.get(code)
+                if name == "F24" and not (self.st.get("buttons", {}).get(name)
+                                          or self.conf.get("buttons", name, fallback="")):
+                    # Short press: dashboard; held: home (sent once, below).
+                    if value == 1:
+                        ayn_down_at, ayn_long_sent = time.monotonic(), False
+                    elif ayn_down_at is not None:
+                        if not ayn_long_sent:
+                            self.action("bottom-dash")
+                        ayn_down_at = None
+                    continue
+                if name and value == 1:
+                    act = self.st.get("buttons", {}).get(name) or \
+                        self.conf.get("buttons", name, fallback="none")
+                    self.action(act)
+            while self.requests is not None:
+                try:
+                    req = self.requests.recv(64).decode(errors="replace").strip()
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    break
+                if (req in REQUEST_ACTIONS or re.fullmatch(r"fan-fixed:\d{1,3}", req)) \
+                        and not os.path.exists(STANDBY_FLAG):
+                    self.action(req)
+                elif req.startswith("rgb-set:") and not os.path.exists(STANDBY_FLAG):
+                    self.set_rgb(req)
+            if (power_down_at is not None and not power_long_sent
+                    and time.monotonic() - power_down_at >= LONG_PRESS_S):
+                power_press(long=True)
+                power_long_sent = True
+            if (ayn_down_at is not None and not ayn_long_sent
+                    and time.monotonic() - ayn_down_at >= AYN_HOLD_S):
+                self.action("bottom-home")
+                ayn_long_sent = True
+            if self.reload:
+                self.reload = False
+                self.conf = load_conf()
+                self.st = load_state()
+                self.apply_profile()
+                self.leds.apply_sticks(self.st)
+                ensure_gamepad_mode(self.conf)
+                ensure_sysbtn_map(self.st)
+                ensure_button_remap(self.st)
+            now = time.monotonic()
+            if now >= next_ui_check:
+                next_ui_check = now + 60.0
+                ensure_webhelper_vulkan()
+                pin_gpu_irqs()
+                record_wifi()
+                if not os.path.exists(STANDBY_FLAG):
+                    ensure_gamepad_mode(self.conf)
+            if now >= next_slow:
+                next_slow = now + (6.0 if os.path.exists(STANDBY_FLAG) else 1.0)
+                p = self.profile_now()
+                self.fan.tick(p, game_fan(self.st), os.path.exists(STANDBY_FLAG))
+                self.leds.tick(self.st.get("power_led", True))
+                # Battery/heat light modes follow the device every 10 s.
+                if now >= next_live and not os.path.exists(STANDBY_FLAG):
+                    next_live = now + 10.0
+                    mode = self.st["rgb"].get("mode")
+                    live = self.leds.live_color(mode) if mode in ("battery", "heat") else None
+                    if live is not None and getattr(self.leds, "shown_rgb", None) != (mode, live):
+                        self.leds.apply_sticks(self.st)
+                self.games.tick(p)
+                # a game with settings of its own started or quit
+                if json.dumps(game_perf(self.st), sort_keys=True) != self.perf_key:
+                    self.apply_profile(flash=False)
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("konkrd must run as root")
+    try:
+        Daemon().run()
+    except Exception as exc:  # never leave the fan at a low fixed speed
+        f = find_fan()
+        if f:
+            wr(f"{f}/pwm1", 255)
+        log(f"fatal: {exc!r}")
+        raise

@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Authors": [{ "Name": "CheyOps Research" }],
+        "Description": "Side margins for maximized apps that draw their own title bar, so the screen's rounded corners cover no buttons",
+        "EnabledByDefault": true,
+        "Id": "foggy-corner-margin",
+        "License": "MIT",
+        "Name": "Rounded corner margins",
+        "Version": "1.0"
+    },
+    "X-Plasma-API": "declarativescript",
+    "X-Plasma-MainScript": "ui/main.qml"
+}

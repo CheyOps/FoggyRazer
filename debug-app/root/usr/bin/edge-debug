@@ -1,0 +1,15 @@
+#!/bin/bash
+# Razer Edge remote debug:  edge-debug status | on | off | uninstall | logs
+S=edge-debug.service
+case "$1" in
+on) systemctl enable --now $S && echo "remote debug is ON" ;;
+off) systemctl disable --now $S; pkill -f "sshd.*edge-debug" ; echo "remote debug is OFF (still installed)" ;;
+uninstall)
+	systemctl disable --now $S 2>/dev/null; pkill -f "sshd.*edge-debug"
+	rm -rf /usr/lib/edge-debug /usr/lib/systemd/system/$S /usr/bin/edge-debug
+	systemctl daemon-reload; echo "remote debug is REMOVED" ;;
+logs) journalctl -b --no-pager -n "${2:-200}" ;;
+status) echo "service: $(systemctl is-active $S), at start-up: $(systemctl is-enabled $S)"; ip -br -4 addr show wlan0
+	ss -Htn state established 'sport = :2222' | awk '{print "connected: "$NF}'; cat /run/konkr-standby >/dev/null 2>&1 && echo "asleep" || true ;;
+*) sed -n 2p "$0" | cut -c3-; exit 1 ;;
+esac

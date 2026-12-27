@@ -1,0 +1,43 @@
+#!/usr/bin/python3
+"""Desktop Mode: let the on-screen keyboard close when a menu is tapped (VS Code and similar apps).
+
+Such an app draws its own menus. Tapping one hides the keyboard, the window grows, the app closes the
+menu because its window changed size, the cursor goes back to the text and the keyboard returns: a
+trap, all within 0.1 s. When the keyboard comes back that fast nobody asked for it, so hide it again;
+the next tap opens the menu. Moving between text boxes does not hide the keyboard at all, so it is
+not affected. Turn off: systemctl --user mask --now edge-keyboard-menus
+"""
+import time
+from gi.repository import Gio, GLib
+
+BOUNCE = 0.3    # seconds; measured 0.04-0.08
+NAME, PATH, IFACE = "org.kde.KWin", "/VirtualKeyboard", "org.kde.kwin.VirtualKeyboard"
+PROPS = "org.freedesktop.DBus.Properties"
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+hidden_at = 0.0
+
+def call(method, args):
+    return bus.call_sync(NAME, PATH, PROPS, method, args, None, Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+
+def hide():
+    try:
+        call("Set", GLib.Variant("(ssv)", (IFACE, "active", GLib.Variant("b", False))))
+    except GLib.Error as e:
+        print("could not hide the keyboard:", e.message, flush=True)
+    return False
+
+def changed(*_):
+    global hidden_at
+    try:
+        active = call("Get", GLib.Variant("(ss)", (IFACE, "active"))).unpack()[0]
+    except GLib.Error:
+        return
+    now = time.monotonic()
+    if not active:
+        hidden_at = now
+    elif now - hidden_at < BOUNCE:
+        hidden_at = 0.0
+        GLib.timeout_add(200, hide)     # sooner, and every other time the window stays small
+
+bus.signal_subscribe(None, IFACE, "activeChanged", PATH, None, 0, changed)
+GLib.MainLoop().run()

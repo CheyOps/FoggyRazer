@@ -1,0 +1,8 @@
+#!/bin/bash
+# Put Foggy Cliff Control into Game Mode's quick menu, instead of Zaviya Control: that one is for other devices
+# and has an installer that erases data. Runs before Decky (plugin_loader) starts.
+set -eu
+D=/home/steamos/homebrew/plugins; [ -d $D ] || exit 0
+rm -rf $D/konkr-control $D/foggy-cliff-control
+cp -r /usr/lib/edge/control-panel $D/foggy-cliff-control
+chown -R steamos: $D/foggy-cliff-control

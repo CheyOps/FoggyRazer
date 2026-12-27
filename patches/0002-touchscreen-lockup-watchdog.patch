@@ -1,0 +1,212 @@
+diff --git a/drivers/input/touchscreen/focaltech_ft3658s_spi.c b/drivers/input/touchscreen/focaltech_ft3658s_spi.c
+index 7eed4fe42a2b..b84ac92b4093 100644
+--- a/drivers/input/touchscreen/focaltech_ft3658s_spi.c
++++ b/drivers/input/touchscreen/focaltech_ft3658s_spi.c
+@@ -28,6 +28,7 @@
+ #include <linux/input/mt.h>
+ #include <linux/input/touchscreen.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -35,6 +36,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/spi/spi.h>
++#include <linux/workqueue.h>
+ 
+ #define FTS_SPI_CMD_WRITE		0x00
+ #define FTS_SPI_CMD_READ		BIT(7)
+@@ -51,6 +53,7 @@
+ 
+ /* Registers of the running (application) firmware */
+ #define FTS_REG_TOUCH_DATA		0x01
++#define FTS_REG_FLOW_COUNT		0x91
+ #define FTS_REG_CHIP_ID2		0x9f
+ #define FTS_REG_CHIP_ID			0xa3
+ #define FTS_REG_POWER_MODE		0xa5
+@@ -94,6 +97,12 @@
+ #define FTS_READY_POLL_MS		200
+ #define FTS_READY_TIMEOUT_MS		1000
+ 
++/* Lockup detection, same period and limits as the vendor driver */
++#define FTS_WATCHDOG_PERIOD_MS		1000
++#define FTS_WATCHDOG_IRQ_RECENT_MS	200
++#define FTS_WATCHDOG_STUCK_FLOW		5
++#define FTS_WATCHDOG_LOST_IRQ		3
++
+ struct ft3658s_ts {
+ 	struct spi_device *spi;
+ 	struct input_dev *input;
+@@ -106,6 +115,13 @@ struct ft3658s_ts {
+ 	u8 *tx_buf;
+ 	u8 *rx_buf;
+ 	u8 touch_buf[FTS_TOUCH_DATA_LEN];
++	struct delayed_work watchdog;
++	unsigned long last_irq;
++	unsigned int stuck_flow;
++	unsigned int lost_irq;
++	unsigned int failed_resets;
++	unsigned int resets;
++	u8 last_flow;
+ };
+ 
+ static int ft3658s_xfer(struct ft3658s_ts *ts, size_t len)
+@@ -395,6 +411,8 @@ static irqreturn_t ft3658s_irq(int irq, void *dev_id)
+ 	unsigned int etype, count;
+ 	int error;
+ 
++	WRITE_ONCE(ts->last_irq, jiffies);
++
+ 	error = ft3658s_read(ts, FTS_REG_TOUCH_DATA, buf, FTS_TOUCH_DATA_LEN);
+ 	if (error) {
+ 		dev_err_ratelimited(dev, "failed to read touch data: %d\n",
+@@ -440,6 +458,112 @@ static irqreturn_t ft3658s_irq(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++static void ft3658s_recover(struct ft3658s_ts *ts, const char *reason)
++{
++	struct device *dev = &ts->spi->dev;
++	int error;
++
++	disable_irq(ts->spi->irq);
++
++	/* The reset line first; cut the power when that did not help */
++	if (ts->failed_resets) {
++		ft3658s_power_off(ts);
++		msleep(20);
++		error = ft3658s_power_on(ts);
++	} else {
++		gpiod_set_value_cansleep(ts->reset_gpio, 1);
++		usleep_range(FTS_RESET_ASSERT_US, FTS_RESET_ASSERT_US + 1000);
++		gpiod_set_value_cansleep(ts->reset_gpio, 0);
++		msleep(FTS_RESET_DELAY_MS);
++		error = 0;
++	}
++	if (!error)
++		error = ft3658s_wait_ready(ts);
++
++	/* Release all contacts */
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++
++	ts->stuck_flow = 0;
++	ts->lost_irq = 0;
++	ts->failed_resets = error ? ts->failed_resets + 1 : 0;
++	ts->resets++;
++	dev_warn(dev, "%s, controller reset %u: %s\n", reason, ts->resets,
++		 error ? "not ready" : "ok");
++
++	enable_irq(ts->spi->irq);
++}
++
++/* Contacts in the report registers, without passing them on */
++static bool ft3658s_has_contact(struct ft3658s_ts *ts)
++{
++	u8 buf[FTS_TOUCH_HDR_LEN + FTS_POINT_LEN];
++	u8 event;
++
++	if (ft3658s_read(ts, FTS_REG_TOUCH_DATA, buf, sizeof(buf)))
++		return false;
++	if ((buf[1] >> 4) != FTS_ETYPE_TOUCH &&
++	    (buf[1] >> 4) != FTS_ETYPE_EVENT_NUM)
++		return false;
++	if ((buf[4] >> 4) >= FTS_MAX_TOUCHES)
++		return false;
++	event = buf[2] >> 6;
++
++	return event == FTS_EVENT_DOWN || event == FTS_EVENT_CONTACT;
++}
++
++/*
++ * The controller can lock up (ESD, charger noise). Like the vendor driver,
++ * check once a second that it answers and that its flow counter runs.
++ */
++static void ft3658s_watchdog(struct work_struct *work)
++{
++	struct ft3658s_ts *ts = container_of(to_delayed_work(work),
++					     struct ft3658s_ts, watchdog);
++	unsigned int period = FTS_WATCHDOG_PERIOD_MS;
++	const char *reason = NULL;
++	u8 id = 0, flow = 0;
++
++	if (time_before(jiffies, READ_ONCE(ts->last_irq) +
++			msecs_to_jiffies(FTS_WATCHDOG_IRQ_RECENT_MS))) {
++		ts->stuck_flow = 0;
++		ts->lost_irq = 0;
++		goto out;
++	}
++
++	if (ft3658s_read_reg(ts, FTS_REG_CHIP_ID, &id) ||
++	    id != FT3658S_CHIP_ID_H) {
++		reason = "no answer";
++	} else if (!ft3658s_read_reg(ts, FTS_REG_FLOW_COUNT, &flow)) {
++		ts->stuck_flow = flow == ts->last_flow ? ts->stuck_flow + 1 : 0;
++		ts->last_flow = flow;
++		if (ts->stuck_flow >= FTS_WATCHDOG_STUCK_FLOW)
++			reason = "firmware stuck";
++	}
++
++	if (!reason) {
++		ts->lost_irq = ft3658s_has_contact(ts) ? ts->lost_irq + 1 : 0;
++		if (ts->lost_irq >= FTS_WATCHDOG_LOST_IRQ)
++			reason = "touch without interrupts";
++	}
++
++	if (reason)
++		ft3658s_recover(ts, reason);
++
++	/* Do not hammer a controller that stays dead */
++	period <<= min(ts->failed_resets, 6U);
++out:
++	queue_delayed_work(system_freezable_power_efficient_wq, &ts->watchdog,
++			   msecs_to_jiffies(period));
++}
++
++static void ft3658s_watchdog_stop(void *data)
++{
++	struct ft3658s_ts *ts = data;
++
++	cancel_delayed_work_sync(&ts->watchdog);
++}
++
+ static int ft3658s_input_init(struct ft3658s_ts *ts)
+ {
+ 	struct device *dev = &ts->spi->dev;
+@@ -540,11 +664,12 @@ static int ft3658s_probe(struct spi_device *spi)
+ 	if (error)
+ 		return dev_err_probe(dev, error, "failed to request IRQ\n");
+ 
+-	/*
+-	 * TODO(device): the vendor driver polls 0xa3 (chip ID) and 0x91 (flow
+-	 * work counter) every second and hard resets the controller when the
+-	 * counter is stuck (ESD recovery). Add it if lockups are observed.
+-	 */
++	INIT_DEFERRABLE_WORK(&ts->watchdog, ft3658s_watchdog);
++	error = devm_add_action_or_reset(dev, ft3658s_watchdog_stop, ts);
++	if (error)
++		return error;
++	queue_delayed_work(system_freezable_power_efficient_wq, &ts->watchdog,
++			   msecs_to_jiffies(FTS_WATCHDOG_PERIOD_MS));
+ 
+ 	return 0;
+ }
+@@ -553,6 +678,7 @@ static int ft3658s_suspend(struct device *dev)
+ {
+ 	struct ft3658s_ts *ts = dev_get_drvdata(dev);
+ 
++	cancel_delayed_work_sync(&ts->watchdog);
+ 	disable_irq(ts->spi->irq);
+ 
+ 	/* Best effort, power is removed right after */
+@@ -577,6 +703,8 @@ static int ft3658s_resume(struct device *dev)
+ 		dev_warn(dev, "controller not ready after resume\n");
+ 
+ 	enable_irq(ts->spi->irq);
++	queue_delayed_work(system_freezable_power_efficient_wq, &ts->watchdog,
++			   msecs_to_jiffies(FTS_WATCHDOG_PERIOD_MS));
+ 
+ 	return 0;
+ }

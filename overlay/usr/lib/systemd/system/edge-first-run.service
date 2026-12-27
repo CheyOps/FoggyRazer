@@ -1,0 +1,11 @@
+[Unit]
+Description=Razer Edge: Steam, desktop and game settings, each made once
+After=edge-control.socket
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/edge/first-run/apply.py --wait
+Nice=10
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Foggy Cliff Control's helper. Runs as root for one request, started by edge-control.socket (only the steamos
+user can open it). One JSON line in, one out: {"op": "get"} or {"op": "set", "key": ..., "value": ...}.
+Only the keys and values listed here are accepted. Heat limits stay with /usr/lib/edge/guard.
+Steam's own settings need Game Mode; set elsewhere, they wait and are applied the next time Steam answers."""
+import base64, glob, json, os, re, subprocess, sys, time
+sys.path.insert(0, "/usr/lib/edge")
+import steamjs
+VAR = "/var/lib/foggy-cliff"; SAVED = VAR + "/control.json"; FAN = "/var/lib/nicole-fan/profil"
+STEAM = "/home/steamos/.local/share/Steam/steamui"
+TIMES = (0, 300, 600, 900, 1800, 3600)
+# key -> (Steam's name, allowed values)
+STEAM_KEYS = {
+    "sleep_battery": ("system_idle_suspend_battery_sec", TIMES),
+    "sleep_charging": ("system_idle_suspend_ac_sec", TIMES),
+    "saver_battery": ("system_idle_screensaver_battery_sec", TIMES),
+    "saver_charging": ("system_idle_screensaver_ac_sec", TIMES),
+    "frame_rate": ("gamescope_app_target_framerate", (30, 60, 90, 120, 144)),   # frame limit, and the screen follows it in games
+    "full_screen": ("gamescope_native_external_res_in_steam", (False, True)),
+}
+MODES = {"quiet": ("silent", "sessiz"), "balanced": ("balanced", "dengeli"), "fast": ("turbo", "performans")}
+MENU = "edge-menu-buttons.service"
+
+def rd(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+def num(path):
+    try:
+        return int(rd(path))
+    except ValueError:
+        return None
+
+def load():
+    try:
+        d = json.loads(rd(SAVED))
+        return {"last": dict(d["last"]), "waiting": dict(d["waiting"])}
+    except (ValueError, KeyError, TypeError):
+        return {"last": {}, "waiting": {}}
+
+def store(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as f:
+        f.write(text)
+    os.replace(path + ".new", path)
+
+def varint(n):
+    out = b""
+    while n > 127:
+        out += bytes([n & 127 | 128]); n >>= 7
+    return out + bytes([n])
+
+def field(name):
+    """Steam's number for a setting, from its own files, so a Steam update cannot shift it unnoticed."""
+    for p in sorted(glob.glob(STEAM + "/*.js"), key=os.path.getsize, reverse=True):
+        with open(p, encoding="utf-8", errors="replace") as f:
+            m = re.search(re.escape(name) + r":\{n:([0-9.e]+),br:[\w.]*(?:readBool|readInt32|readUint32)", f.read())
+        if m:
+            return int(float(m[1]))
+    raise ValueError(f"Steam does not know {name} any more")
+
+def steam_set(key, value):
+    name = STEAM_KEYS[key][0]
+    msg = varint(field(name) << 3) + varint(int(value))
+    steamjs.run(f'SteamClient.Settings.SetSetting("{base64.b64encode(msg).decode()}");1')
+    if key == "frame_rate":    # the one Steam uses when its frame limit is switched off
+        n = field("gamescope_display_refresh_rate")
+        steamjs.run(f'SteamClient.Settings.SetSetting("{base64.b64encode(varint(n << 3) + varint(value)).decode()}");1')
+    if key == "full_screen":
+        steamjs.run(f"SteamClient.System.DisplayManager.SetGamescopeInternalResolution({2400 if value else 1920},1080);1")
+
+def steam_get():
+    js = "JSON.stringify((c=>[" + ",".join(f"c.{n}" for n, _ in STEAM_KEYS.values()) + "])(settingsStore.clientSettings))"
+    return dict(zip(STEAM_KEYS, json.loads(steamjs.run(js))))
+
+def steam_sync(d):
+    """Apply what is waiting, read everything. Returns whether Steam answered."""
+    try:
+        now = steam_get()
+    except Exception:       # Desktop Mode, or Steam still starting
+        return False
+    for key, value in list(d["waiting"].items()):
+        if key in STEAM_KEYS and value in STEAM_KEYS[key][1]:
+            steam_set(key, value); now[key] = value
+        del d["waiting"][key]
+    d["last"] = now
+    return True
+
+def mode():
+    try:
+        p = json.loads(rd("/var/lib/konkrd/state.json")).get("profile")
+    except (ValueError, AttributeError):
+        p = None
+    return next((k for k, v in MODES.items() if v[0] == p), "balanced")
+
+def ticks():
+    t = [int(x) for x in rd("/proc/stat").split("\n")[0].split()[1:9]]
+    return sum(t), t[3] + t[4]      # all, idle
+
+def device():
+    a = ticks(); time.sleep(0.25); b = ticks()
+    mhz = [f for p in glob.glob("/sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq") if (f := num(p))]
+    gpu = [f for p in glob.glob("/sys/class/devfreq/*.gpu/cur_freq") if (f := num(p))]
+    mem = {k: int(v) * 1024 for k, v in re.findall(r"^(\w+):\s+(\d+) kB", rd("/proc/meminfo"), re.M)}
+    disk = os.statvfs("/")
+    gb = lambda n: round(n / 1e9, 1)
+    return {"cpu_load": round(100 * (1 - (b[1] - a[1]) / max(1, b[0] - a[0]))), "cpu_ghz": round(max(mhz) / 1e6, 1) if mhz else None,
+            "gpu_mhz": round(gpu[0] / 1e6) if gpu else None,
+            "mem_used": gb(mem["MemTotal"] - mem["MemAvailable"]), "mem_total": gb(mem["MemTotal"]),
+            "swap_used": gb(mem["SwapTotal"] - mem["SwapFree"]), "swap_total": gb(mem["SwapTotal"]),
+            "disk_free": gb(disk.f_bavail * disk.f_frsize), "disk_total": gb(disk.f_blocks * disk.f_frsize),
+            "uptime_min": int(float(rd("/proc/uptime").split()[0]) // 60)}
+
+def status():
+    b = "/sys/class/power_supply/qcom-battmgr-bat/"; u = "/sys/class/power_supply/qcom-battmgr-usb/"
+    watts = lambda d: round((num(d + "voltage_now") or 0) * (num(d + "current_now") or 0) / 1e12, 1)
+    soc = [t for p in glob.glob("/sys/class/thermal/thermal_zone*/temp") if (t := num(p)) is not None and -40000 < t < 150000]
+    plugged = rd(u + "online") == "1"; temp = num(b + "temp"); fan = rd("/run/nicole-fan").split()
+    return {"percent": num(b + "capacity"), "plugged": plugged, "full": rd(b + "status") == "Full",
+            "charger_w": watts(u) if plugged else 0, "battery_w": watts(b),
+            "battery_c": None if temp is None else temp / 10, "chip_c": round(max(soc) / 1000) if soc else None,
+            "fan_percent": round(int(fan[1]) / 2.55) if len(fan) > 1 and fan[1].isdigit() else None}     # power, not rpm: pulses per turn are unknown
+
+def get(d):
+    before = json.dumps(d, sort_keys=True); up = steam_sync(d)
+    if json.dumps(d, sort_keys=True) != before:
+        store(SAVED, json.dumps(d))
+    menu = subprocess.run(["systemctl", "is-active", "-q", MENU]).returncode == 0
+    return {"ok": True, "steam": up, "waiting": sorted(d["waiting"]), "status": status(), "device": device(),
+            "settings": {**d["last"], **d["waiting"], "mode": mode(), "menu_buttons": menu}}
+
+def put(d, key, value):
+    if key in STEAM_KEYS:
+        allowed = STEAM_KEYS[key][1]
+        if value not in allowed or type(value) is not type(allowed[0]):
+            raise ValueError("value not allowed")
+        d["waiting"][key] = value; store(SAVED, json.dumps(d))
+    elif key == "mode" and isinstance(value, str) and value in MODES:
+        perf, fan = MODES[value]
+        store(FAN, fan + "\n")
+        subprocess.run(["konkrctl", "profile", perf], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif key == "menu_buttons" and isinstance(value, bool):
+        for a in (["unmask", MENU], ["start", MENU]) if value else (["mask", "--now", MENU],):
+            subprocess.run(["systemctl", "-q", *a], check=True, timeout=20)
+    else:
+        raise ValueError("unknown setting or value")
+
+def main():
+    try:
+        q = json.loads(sys.stdin.readline(4096)); d = load()
+        if q.get("op") == "set":
+            put(d, q.get("key"), q.get("value"))
+        elif q.get("op") != "get":
+            raise ValueError("unknown request")
+        r = get(d)
+    except Exception as e:
+        r = {"ok": False, "error": str(e)}
+    print(json.dumps(r), flush=True)
+
+if __name__ == "__main__":
+    main()

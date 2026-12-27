@@ -1,0 +1,12 @@
+# yours alone: addresses, serial numbers, keys, backups, camera pictures
+/device/
+/backup/
+/private/
+/logs/
+/.claude/
+# other people's files that may not be passed on: tools/prepare.sh fetches them
+/downloads/
+# made by tools/build.sh
+/build/
+/branding/out/
+__pycache__/

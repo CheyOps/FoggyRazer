@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Name Foggy Cliff in os-release: Steam's Settings > System and Desktop Mode's About page show it.
+Rewritten from Zaviya's script of the same name (GPL-2.0). ID, VERSION_ID and BUILD_ID stay as they are,
+Steam reads those. Runs on each boot.   os-release-version [ROOT]"""
+import os, re, sys
+from pathlib import Path
+root = Path(sys.argv[1] if len(sys.argv) > 1 else "/")
+version = (root / "usr/share/foggy-cliff/version").read_text().strip()
+want = {"NAME": '"Foggy Cliff OS"', "PRETTY_NAME": f'"Foggy Cliff OS {version}"', "VERSION": f'"{version}"', "LOGO": "zaviya"}
+drop = {"HOME_URL", "DOCUMENTATION_URL", "SUPPORT_URL", "BUG_REPORT_URL"}   # Zaviya's; not their job to support this
+
+def write(path, text):
+    if path.read_text() != text:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text); os.chmod(tmp, 0o644); os.replace(tmp, path)
+
+for rel in ("etc/os-release", "usr/lib/os-release"):
+    path = root / rel
+    if path.is_file():
+        lines = [l for l in path.read_text().splitlines() if l.split("=", 1)[0] not in drop and l.split("=", 1)[0] not in want]
+        write(path, "\n".join([f"{k}={v}" for k, v in want.items()] + lines) + "\n")
+# The start menu shows the account's full name. A name the user chose stays.
+passwd = root / "etc/passwd"
+if passwd.is_file():
+    write(passwd, re.sub(r"^(steamos:[^:]*:[^:]*:[^:]*:)(?:SteamOS|Zaviya) user:", r"\1Foggy Cliff user:", passwd.read_text(), flags=re.M))
